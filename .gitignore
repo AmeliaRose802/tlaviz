@@ -1,0 +1,16 @@
+.venv/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+states/
+*.old
+
+# Local scratch files and unpublished lab material.
+/.before.txt
+/.scratch/
+/tests/
+**/Shard*
+**/Handoff*
+**/LinearizableKV*
+**/lab*/
+**/model-part*/

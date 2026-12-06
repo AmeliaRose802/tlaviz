@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tlaviz</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/vendor/codemirror/codemirror.css">
+  <link rel="stylesheet" href="/static/vendor/codemirror/addon/dialog/dialog.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/graph.css">
+  <link rel="stylesheet" href="/static/css/design.css">
+  <script src="/static/js/theme-init.js"></script>
+  <script src="/static/vendor/marked/marked.umd.js" defer></script>
+  <script src="/static/vendor/dompurify/purify.min.js" defer></script>
+  <script src="/static/vendor/codemirror/codemirror.js" defer></script>
+  <script src="/static/vendor/codemirror/addon/edit/matchbrackets.js" defer></script>
+  <script src="/static/vendor/codemirror/addon/edit/closebrackets.js" defer></script>
+  <script src="/static/vendor/codemirror/addon/selection/active-line.js" defer></script>
+  <script src="/static/vendor/codemirror/addon/dialog/dialog.js" defer></script>
+  <script src="/static/vendor/codemirror/addon/search/searchcursor.js" defer></script>
+  <script src="/static/vendor/codemirror/addon/search/search.js" defer></script>
+  <script src="/static/vendor/codemirror/addon/search/jump-to-line.js" defer></script>
+  <script src="/static/vendor/codemirror/addon/comment/comment.js" defer></script>
+  <script type="module" src="/static/js/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="topbar">
+    <button class="icon-btn" id="sidebar-toggle" title="Toggle file list" aria-label="Toggle file list" aria-controls="sidebar" aria-expanded="true">☰</button>
+    <div class="brand" title="tlaviz – deterministic TLA+ explorer"><span class="brand-logo" aria-hidden="true">◇</span>tlaviz</div>
+    <div class="spec-picker">
+      <span class="spec-name" id="spec-name">No spec selected</span>
+      <label class="model-label" for="cfg-select">Setup</label>
+      <select id="cfg-select" aria-label="Model configuration (.cfg)" disabled></select>
+    </div>
+    <div class="topbar-actions">
+      <button class="btn ghost" id="reanalyze-btn" title="Re-run analysis (SANY)" disabled>⟳ Analyze</button>
+      <a class="btn ghost" id="export-btn" title="Download Markdown" aria-disabled="true">⬇ Markdown</a>
+      <button class="btn ghost" id="notation-btn" aria-pressed="false">TLA+ notation</button>
+      <button class="icon-btn" id="theme-btn" title="Theme: auto" aria-label="Toggle color theme">◐</button>
+      <button class="icon-btn" id="help-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Files">
+      <div class="sidebar-head">
+        <input type="search" id="file-filter" placeholder="Filter  ( / )" aria-label="Filter models and files">
+        <button class="icon-btn small" id="new-file-btn" title="New .tla / .cfg file" aria-label="New file">＋</button>
+        <button class="icon-btn small" id="refresh-files-btn" title="Refresh file list" aria-label="Refresh file list">⟳</button>
+      </div>
+      <div class="side-mode" role="radiogroup" aria-label="Sidebar view">
+        <button role="radio" id="side-models" aria-checked="true">Models</button>
+        <button role="radio" id="side-files" aria-checked="false">Files</button>
+      </div>
+      <nav id="file-tree" class="file-tree" aria-label="Models and files"></nav>
+    </aside>
+
+    <main id="main" class="main">
+      <nav class="tabs" role="tablist" aria-label="Spec views">
+        <button role="tab" id="tabbtn-review" aria-controls="tab-review" data-tab="review" aria-selected="true">✓ Review<span class="tab-badge" id="review-badge" hidden></span><kbd>Alt 1</kbd></button>
+        <button role="tab" id="tabbtn-explorer" aria-controls="tab-explorer" data-tab="explorer" aria-selected="false">▶ Step through<kbd>Alt 2</kbd></button>
+        <span class="tabs-sep" aria-hidden="true">Technical</span>
+        <button role="tab" class="tech" id="tabbtn-overview" aria-controls="tab-overview" data-tab="overview" aria-selected="false">Docs<kbd>Alt 3</kbd></button>
+        <button role="tab" class="tech" id="tabbtn-editor" aria-controls="tab-editor" data-tab="editor" aria-selected="false">Source<span class="dirty-dot" id="editor-dirty-dot" hidden>●</span><kbd>Alt 4</kbd></button>
+        <button role="tab" class="tech" id="tabbtn-check" aria-controls="tab-check" data-tab="check" aria-selected="false">Model checker<span class="tab-badge" id="check-badge" hidden></span><kbd>Alt 5</kbd></button>
+        <button role="tab" class="tech" id="tabbtn-graph" aria-controls="tab-graph" data-tab="graph" aria-selected="false">State graph<kbd>Alt 6</kbd></button>
+      </nav>
+
+      <section class="tabpanel" role="tabpanel" id="tab-review" aria-labelledby="tabbtn-review"></section>
+      <section class="tabpanel" role="tabpanel" id="tab-overview" aria-labelledby="tabbtn-overview" hidden></section>
+      <section class="tabpanel" role="tabpanel" id="tab-editor" aria-labelledby="tabbtn-editor" hidden></section>
+      <section class="tabpanel" role="tabpanel" id="tab-check" aria-labelledby="tabbtn-check" hidden></section>
+      <section class="tabpanel" role="tabpanel" id="tab-explorer" aria-labelledby="tabbtn-explorer" hidden></section>
+      <section class="tabpanel" role="tabpanel" id="tab-graph" aria-labelledby="tabbtn-graph" hidden></section>
+    </main>
+  </div>
+
+  <footer class="statusbar" role="status" aria-live="polite">
+    <span id="status-tools" class="status-item">Checking tools…</span>
+    <span id="status-file" class="status-item"></span>
+    <span id="status-analysis" class="status-item"></span>
+    <span class="status-spacer"></span>
+    <span id="status-msg" class="status-item"></span>
+  </footer>
+
+  <div id="toasts" class="toasts" aria-live="assertive"></div>
+
+  <dialog id="help-dialog" class="dialog">
+    <h2>Keyboard shortcuts</h2>
+    <table class="kbd-table">
+      <tr><td><kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>6</kbd></td><td>Switch tab</td></tr>
+      <tr><td><kbd>/</kbd></td><td>Filter files</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save file (re-analyzes)</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>Alt</kbd>+<kbd>G</kbd></td><td>Find / jump to line (editor)</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>/</kbd></td><td>Toggle <code>\*</code> comment (editor)</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Run TLC (model check tab)</td></tr>
+      <tr><td><kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>k</kbd>/<kbd>j</kbd></td><td>Previous / next trace step</td></tr>
+      <tr><td><kbd>1</kbd>…<kbd>9</kbd></td><td>Take step N (step through)</td></tr>
+      <tr><td><kbd>u</kbd> / <kbd>Backspace</kbd></td><td>Undo step (explorer)</td></tr>
+      <tr><td><kbd>r</kbd></td><td>Random step (explorer)</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>Close full-screen diagram / dialog</td></tr>
+    </table>
+    <form method="dialog"><button class="btn">Close</button></form>
+  </dialog>
+</body>
+</html>
