@@ -227,6 +227,13 @@ class Workspace:
         self.proof_results: dict[str, dict[str, Any]] = {}
         self.results_lock = threading.Lock()
         self.induced_lock = threading.Lock()
+        # Stale-while-revalidate for the page's main reads: family (key minus the folder signature)
+        # -> latest value, so an edit on disk never makes the page wait for a fresh analysis.
+        self._latest: dict[Any, Any] = {}
+        self._refreshing: set[Any] = set()
+        self._refresh_errors: dict[Any, BaseException] = {}
+        self._refresh_lock = threading.Lock()
+        self.stale_reads: set[str] = set()  # specs whose last marks/comments read used a stale analysis
 
     # -- paths -----------------------------------------------------------------
 
@@ -364,17 +371,67 @@ class Workspace:
                 lock = self._key_locks[key] = threading.Lock()
             return lock
 
-    def cached(self, cache: LRU, key: Any, compute: Callable[[], Any]) -> tuple[Any, bool]:
+    def cached(self, cache: LRU, key: Any, compute: Callable[[], Any], *, family: Any = None) -> tuple[Any, Any]:
+        """Cached value of ``key``; computes it at most once at a time per key.
+
+        With ``family`` (the key without the folder signature) a request never waits for a
+        recomputation when an older value exists: it gets that value (hit flag ``"stale"``) while
+        the fresh one is computed in the background."""
         hit = cache.get(key)
         if hit is not None:
+            if family is not None:
+                with self._refresh_lock:
+                    self._latest[family] = hit
             return hit, True
+        if family is not None:
+            with self._refresh_lock:
+                prev = self._latest.get(family)
+                err = self._refresh_errors.pop(key, None)
+            if prev is not None and err is None:
+                self._refresh_async(cache, key, compute, family)
+                return prev, "stale"
         with self.key_lock(key):
             hit = cache.get(key)
             if hit is not None:
                 return hit, True
             value = compute()
             cache.put(key, value)
+            if family is not None:
+                with self._refresh_lock:
+                    self._latest[family] = value
             return value, False
+
+    def _refresh_async(self, cache: LRU, key: Any, compute: Callable[[], Any], family: Any) -> None:
+        with self._refresh_lock:
+            if key in self._refreshing:
+                return
+            self._refreshing.add(key)
+
+        def work() -> None:
+            try:
+                with self.key_lock(key):
+                    if cache.get(key) is None:
+                        value = compute()
+                        cache.put(key, value)
+                        with self._refresh_lock:
+                            self._latest[family] = value
+            except BaseException as exc:  # noqa: BLE001 - surfaced by the next request for this key
+                with self._refresh_lock:
+                    self._refresh_errors[key] = exc
+            finally:
+                with self._refresh_lock:
+                    self._refreshing.discard(key)
+
+        threading.Thread(target=work, name="tlaviz-refresh", daemon=True).start()
+
+    def is_fresh(self, cache: LRU, key: Any) -> bool:
+        return cache.get(key) is not None
+
+    def changes_token(self, spec: Path) -> str:
+        """Fingerprint of the spec folder's .tla/.cfg files (changes whenever one is edited)."""
+        import hashlib
+
+        return hashlib.sha1(repr(self.dir_signature(spec)).encode()).hexdigest()[:16]
 
     # -- jobs ------------------------------------------------------------------
 
@@ -449,8 +506,9 @@ class Workspace:
 # ---------------------------------------------------------------------------
 
 
-def _analyze(ws: Workspace, spec: Path, cfg: Path | None) -> tuple[dict[str, Any], bool]:
-    key = ("analyze", str(spec), str(cfg) if cfg else None, ws.dir_signature(spec))
+def _analyze(ws: Workspace, spec: Path, cfg: Path | None, *, allow_stale: bool = False) -> tuple[dict[str, Any], Any]:
+    family = ("analyze", str(spec), str(cfg) if cfg else None)
+    key = (*family, ws.dir_signature(spec))
 
     def compute() -> dict[str, Any]:
         analyze = _func("analyze", "analyze")
@@ -486,7 +544,7 @@ def _analyze(ws: Workspace, spec: Path, cfg: Path | None) -> tuple[dict[str, Any
             "elapsed_ms": int((time.time() - t0) * 1000),
         }
 
-    return ws.cached(ws.analysis_cache, key, compute)
+    return ws.cached(ws.analysis_cache, key, compute, family=family if allow_stale else None)
 
 
 def _render_trace(result: Any) -> tuple[str | None, str | None]:
@@ -691,9 +749,10 @@ def _fallback_prose(text: str) -> dict[str, Any]:
     return {"text": f"`{text}`", "children": [], "tla": text, "loc": None, "fallback": True}
 
 
-def _review_static(ws: Workspace, body: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+def _review_static(ws: Workspace, body: dict[str, Any], *, allow_stale: bool = False) -> tuple[dict[str, Any], Any]:
     spec, cfg = ws.spec_and_cfg(body)
-    key = ("review-static", str(spec), str(cfg) if cfg else None, ws.dir_signature(spec))
+    family = ("review-static", str(spec), str(cfg) if cfg else None)
+    key = (*family, ws.dir_signature(spec))
 
     def compute() -> dict[str, Any]:
         ir = _spec_ir(ws, spec, cfg)
@@ -719,9 +778,19 @@ def _review_static(ws: Workspace, body: dict[str, Any]) -> tuple[dict[str, Any],
                         errors.setdefault("definitions", f"{d.name}: {type(exc).__name__}: {exc}")
                 if ("invariant" in d.roles or "type_invariant" in d.roles) and d.name not in inv_names and ir.model is None:
                     inv_names.append(d.name)
+        # Rules of the whole model: every setup (cfg) of this spec, for the model review page.
+        model_invs: list[str] = list(inv_names)
+        model_props: list[str] = list(properties)
+        try:
+            cfg_paths = [str(ws.resolve(m["cfg"], suffixes={".cfg"})) for m in _spec_models(ws, spec)]
+            for st in _func("setups", "compare_setups")(cfg_paths, None) if cfg_paths else []:
+                model_invs += [n for n in st.invariants if n not in model_invs]
+                model_props += [n for n in st.properties if n not in model_props]
+        except Exception as exc:  # noqa: BLE001
+            errors.setdefault("model_rules", f"{type(exc).__name__}: {exc}")
         conjuncts: dict[str, Any] = {}
         antecedents: dict[str, Any] = {}
-        for name in inv_names:
+        for name in model_invs:
             c = _safe(errors, "conjuncts", lambda n=name: english("invariant_conjuncts")(ir, n))
             if c is not None:
                 conjuncts[name] = [{"tla": t, "prose": to_jsonable(p)} for t, p in c]
@@ -732,7 +801,7 @@ def _review_static(ws: Workspace, body: dict[str, Any]) -> tuple[dict[str, Any],
         proofs_json: list[Any] = []
         proof_defs: dict[str, Any] = {}
         proof_conjuncts: dict[str, Any] = {}
-        res = _safe(errors, "proofs", lambda: _func("proofs", "proofs_for")(str(spec), ir))
+        res = _safe(errors, "proofs", lambda: _proofs_for(ws, spec, ir))
         if res:
             reports, pspecs = res
             for r in reports:
@@ -768,6 +837,8 @@ def _review_static(ws: Workspace, body: dict[str, Any]) -> tuple[dict[str, Any],
             if amod is not None:
                 rj["abstract_actions"] = [d.name for d in amod.definitions if "action" in d.roles]
                 rj["abstract_variables"] = [v.name for v in amod.variables]
+                rj["abstract_variable_docs"] = {v.name: v.doc for v in amod.variables if v.doc}
+            _describe_mapping(ir, rj)
             render = _render_func("mapping_diagram")
             if render is not None:
                 try:
@@ -781,11 +852,13 @@ def _review_static(ws: Workspace, body: dict[str, Any]) -> tuple[dict[str, Any],
             "variables": to_jsonable(variables),
             "findings": to_jsonable(findings),
             "scope": to_jsonable(scope),
-            "invariants": {n: definitions.get(n) for n in inv_names},
+            "invariants": {n: definitions.get(n) for n in model_invs},
             "invariant_names": inv_names,
             "property_names": properties,
-            "headlines": _rule_headlines(ir, list(inv_names) + list(properties)),
-            "doc_titles": _doc_titles(ir, list(inv_names) + list(properties) + list(actions or {})),
+            "model_invariant_names": model_invs,
+            "model_property_names": model_props,
+            "headlines": _rule_headlines(ir, list(model_invs) + list(model_props)),
+            "doc_titles": _doc_titles(ir, list(model_invs) + list(model_props) + list(actions or {})),
             "conjuncts": conjuncts,
             "antecedents": antecedents,
             "definitions": definitions,
@@ -801,7 +874,7 @@ def _review_static(ws: Workspace, body: dict[str, Any]) -> tuple[dict[str, Any],
             "cfg": ws.rel(cfg) if cfg else None,
         }
 
-    return ws.cached(ws.analysis_cache, key, compute)
+    return ws.cached(ws.analysis_cache, key, compute, family=family if allow_stale else None)
 
 
 def _inside(ws: Workspace, path: str) -> bool:
@@ -919,6 +992,34 @@ def _induced(ws: Workspace, src: dict[str, Any], abstract: Any = None) -> dict[s
     }
 
 
+def _proofs_for(ws: Workspace, spec: Path, ir: Any) -> Any:
+    """proofs.proofs_for (static outline: SANY of every proof module, no tlapm), cached per folder state."""
+    fn = _func("proofs", "proofs_for")
+    key = ("proofs_for", str(spec), ws.dir_signature(spec))
+    value, _ = ws.cached(ws.analysis_cache, key, lambda: fn(str(spec), ir))
+    return value
+
+
+def _review_export(ws: Workspace, spec: Path, cfg: Path | None) -> str:
+    """The reviewer's guide: the model review plus a short section per setup, from cached results."""
+    render = _func("render_review", "render_review_markdown")
+    ir = _spec_ir(ws, spec, cfg if cfg is not None else ws.default_cfg(spec))
+    all_reports: dict[str, Any] = {}
+    for m in _spec_models(ws, spec):
+        c = ws.resolve(m["cfg"], suffixes={".cfg"})
+        hit = ws.latest_result(spec, c)
+        all_reports[os.path.relpath(c, spec.parent).replace(os.sep, "/")] = hit["result"] if hit else None
+    report = None
+    if cfg is not None:
+        hit = ws.latest_result(spec, cfg)
+        if hit and type(hit["result"]).__name__ == "ReviewReport":
+            report = hit["result"]
+    try:
+        return render(ir, report, all_reports=all_reports, reference_link=spec.stem + ".md")
+    except Exception as exc:  # noqa: BLE001
+        raise ApiError(500, f"rendering the reviewer's guide failed: {type(exc).__name__}: {exc}") from exc
+
+
 def _spec_models(ws: Workspace, spec: Path) -> list[dict[str, Any]]:
     """The model (cfg) entries of /api/models that belong to ``spec`` (friendly labels included)."""
     rel = ws.rel(spec)
@@ -948,7 +1049,7 @@ def _guarantees(ws: Workspace, body: dict[str, Any]) -> dict[str, Any]:
         meta[ws.rel(c)] = {"checked_at": hit["time"] if hit else None, "kind": type(hit["result"]).__name__ if hit else None}
     proofs = None
     try:
-        static_reports, _ = _func("proofs", "proofs_for")(str(spec), ir)
+        static_reports, _ = _proofs_for(ws, spec, ir)
         proofs = []
         for r in static_reports:
             key = str(Path(r.path).resolve()) if r.path else None
@@ -988,6 +1089,29 @@ def _guarantees(ws: Workspace, body: dict[str, Any]) -> dict[str, Any]:
         g["rule_headline"] = heads.get(g.get("name"))
         g["doc_title"] = titles.get(g.get("name"))
     return out
+
+
+def _describe_mapping(ir: Any, rj: dict[str, Any]) -> None:
+    """Per mapping entry: the definition it names (if any), its author sentence and a short verified sentence."""
+    import re as _re
+
+    try:
+        headline = _func("english", "rule_headline")
+        words = getattr(_module("english"), "name_words", None)
+    except ApiError:
+        return
+    for m in rj.get("mapping") or []:
+        tla = str(m.get("tla") or "").strip()
+        if m.get("implicit") or not _re.fullmatch(r"[A-Za-z_]\w*", tla):
+            continue
+        m["def_name"] = tla
+        m["doc_title"] = _doc_titles(ir, [tla]).get(tla)
+        try:
+            hl = headline(ir, tla)
+        except Exception:  # noqa: BLE001
+            hl = None
+        if hl and not (words and hl == words(tla)):
+            m["headline"] = hl
 
 
 def _doc_titles(ir: Any, names: list[Any]) -> dict[str, Any]:
@@ -1498,6 +1622,27 @@ def _setups(ws: Workspace, body: dict[str, Any]) -> dict[str, Any]:
     return {"setups": out}
 
 
+def _split_words(name: str) -> str:
+    """CamelCase file-name part -> words, keeping acronyms and digit runs together ("2PCMultiGet" -> "2PC Multi Get")."""
+    s = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", name)  # fooBar, foo2
+    s = re.sub(r"(?<=[A-Z0-9])(?=[A-Z][a-z])", " ", s)  # PCMove -> PC Move, 2Move -> 2 Move
+    return s.replace("_", " ").strip()
+
+
+def _setup_label(spec_stem: str, cfg_stem: str) -> str:
+    """A setup's label: what its file name adds to the model's name, or its whole name when it does not
+    start with the model's name (e.g. ShardTransactions2PC.cfg as a setup of ShardReconfigurationModel)."""
+    if cfg_stem == spec_stem:
+        return "Default setup"
+    base = spec_stem
+    for suffix in ("Model", "Spec"):  # ShardReconfigurationModel -> setups named ShardReconfigurationX
+        if base.endswith(suffix) and not cfg_stem.startswith(base):
+            base = base[: -len(suffix)]
+    if base and cfg_stem.startswith(base) and len(cfg_stem) > len(base):
+        return _split_words(cfg_stem[len(base):])
+    return _split_words(cfg_stem)
+
+
 def _models(ws: Workspace) -> dict[str, Any]:
     """Group .cfg files with the spec they belong to ("models to review")."""
     files = ws.list_files()
@@ -1527,12 +1672,7 @@ def _models(ws: Workspace) -> dict[str, Any]:
                 # alphabetical.
                 fits.sort(key=lambda t: (*_name_match(Path(t).stem, cstem), t))
                 owner, how = (fits[0], "defines every name the model uses") if fits else (None, "no matching spec found")
-            spec_stem = Path(owner).stem if owner else ""
-            common = os.path.commonprefix([spec_stem, cstem])
-            while common and len(common) < len(cstem) and not cstem[len(common)].isupper():
-                common = common[:-1]
-            variant = cstem[len(common):]
-            label = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", variant).strip() if variant else "Default setup"
+            label = _setup_label(Path(owner).stem if owner else "", cstem)
             models.append({"spec": owner, "cfg": c, "label": label or "Default setup", "description": desc, "match": how})
             if owner:
                 used.add(owner)
@@ -1592,19 +1732,31 @@ def _notes_spec(ws: Workspace, path: Any) -> Path:
     return ws.resolve(path, suffixes={".tla"})
 
 
-def _notes_ir(ws: Workspace, spec: Path, cfg: Any = None) -> Any:
+def _notes_ir(ws: Workspace, spec: Path, cfg: Any = None, *, allow_stale: bool = True) -> Any:
+    """IR for marks/comments; reads may use the previous analysis while a fresh one is computed
+    (the page polls, so stale/changed states catch up within seconds)."""
     cfg_path = ws.resolve(cfg, suffixes={".cfg"}) if cfg else ws.default_cfg(spec)
-    return _spec_ir(ws, spec, cfg_path)
+    if not allow_stale:
+        return _spec_ir(ws, spec, cfg_path)
+    data, hit = _analyze(ws, spec, cfg_path, allow_stale=True)
+    if hit == "stale":
+        ws.stale_reads.add(str(spec))
+    else:
+        ws.stale_reads.discard(str(spec))
+    return data["_spec"]
 
 
-def _setup_abs(ws: Workspace, name: Any) -> str:
-    return str(ws.resolve(name, suffixes={".cfg"}))
+def _setup_local(ws: Workspace, spec: Path, name: Any) -> str:
+    """Root-relative cfg path from the UI -> path relative to the spec's folder (what marks/comments store)."""
+    cfg = ws.resolve(name, suffixes={".cfg"})
+    return os.path.relpath(cfg, spec.parent).replace(os.sep, "/")
 
 
-def _setup_rel(ws: Workspace, name: Any) -> Any:
+def _setup_rel(ws: Workspace, spec: Path, name: Any) -> Any:
+    """Spec-folder-relative cfg name -> root-relative path for the UI."""
     try:
-        p = Path(str(name))
-        return ws.rel(p) if p.is_absolute() and _inside(ws, p) else name
+        p = (spec.parent / str(name)).resolve()
+        return ws.rel(p) if _inside(ws, p) else name
     except Exception:  # noqa: BLE001
         return name
 
@@ -1615,10 +1767,10 @@ def _marks_get(ws: Workspace, query: dict[str, str]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, m in status.items():
         if m.get("kind") == "setup":
-            m = {**m, "name": _setup_rel(ws, m.get("name"))}
+            m = {**m, "name": _setup_rel(ws, spec, m.get("name"))}
             key = f"setup:{m['name']}"
         out[key] = m
-    return {"path": ws.rel(spec), "marks": out}
+    return {"path": ws.rel(spec), "marks": out, "analysis_stale": str(spec) in ws.stale_reads}
 
 
 def _marks_put(ws: Workspace, body: dict[str, Any]) -> dict[str, Any]:
@@ -1630,9 +1782,9 @@ def _marks_put(ws: Workspace, body: dict[str, Any]) -> dict[str, Any]:
     if note is not None and not isinstance(note, str):
         raise ApiError(400, "'note' must be a string")
     if kind == "setup":
-        name = _setup_abs(ws, name)
+        name = _setup_local(ws, spec, name)
     try:
-        _func("marks", "set_mark")(str(spec), _notes_ir(ws, spec, body.get("cfg")), kind, name,
+        _func("marks", "set_mark")(str(spec), _notes_ir(ws, spec, body.get("cfg"), allow_stale=False), kind, name,
                                    reviewed=bool(body.get("reviewed", True)), note=(note or "").strip()[:500] or None)
     except KeyError as exc:
         raise ApiError(404, str(exc).strip("'\"")) from exc
@@ -1641,10 +1793,10 @@ def _marks_put(ws: Workspace, body: dict[str, Any]) -> dict[str, Any]:
     return _marks_get(ws, {"path": ws.rel(spec), "cfg": body.get("cfg") or ""})
 
 
-def _thread_out(ws: Workspace, t: dict[str, Any]) -> dict[str, Any]:
+def _thread_out(ws: Workspace, spec: Path, t: dict[str, Any]) -> dict[str, Any]:
     a = dict(t.get("anchor") or {})
     if a.get("kind") == "setup":
-        a["name"] = _setup_rel(ws, a.get("name"))
+        a["name"] = _setup_rel(ws, spec, a.get("name"))
     a.pop("sources", None)
     a.pop("fingerprint", None)
     return {**t, "anchor": a}
@@ -1657,9 +1809,9 @@ def _comments_get(ws: Workspace, query: dict[str, str]) -> dict[str, Any]:
     except ApiError:
         ir = None
     threads = _func("comments", "threads_with_state")(str(spec), ir)
-    out = [_thread_out(ws, t) for t in threads]
+    out = [_thread_out(ws, spec, t) for t in threads]
     counts = {s: sum(1 for t in out if t.get("status") == s) for s in ("open", "answered", "resolved")}
-    return {"path": ws.rel(spec), "threads": out, "counts": counts}
+    return {"path": ws.rel(spec), "threads": out, "counts": counts, "analysis_stale": str(spec) in ws.stale_reads}
 
 
 def _comments_add(ws: Workspace, body: dict[str, Any]) -> dict[str, Any]:
@@ -1684,12 +1836,12 @@ def _comments_add(ws: Workspace, body: dict[str, Any]) -> dict[str, Any]:
         name = anchor.get("name")
         if not isinstance(name, str) or not name:
             raise ApiError(400, "anchor 'name' is required")
-        anchor = {"kind": kind, "name": _setup_abs(ws, name) if kind == "setup" else name}
+        anchor = {"kind": kind, "name": _setup_local(ws, spec, name) if kind == "setup" else name}
     else:
         raise ApiError(400, f"unknown anchor kind: {kind}")
     setup = body.get("setup")
     try:
-        ir = _notes_ir(ws, spec, body.get("cfg"))
+        ir = _notes_ir(ws, spec, body.get("cfg"), allow_stale=False)
     except ApiError:
         ir = None
     try:
@@ -1699,7 +1851,7 @@ def _comments_add(ws: Workspace, body: dict[str, Any]) -> dict[str, Any]:
         raise ApiError(404, str(exc).strip("'\"")) from exc
     except ValueError as exc:
         raise ApiError(400, str(exc)) from exc
-    return {"thread": _thread_out(ws, t)}
+    return {"thread": _thread_out(ws, spec, t)}
 
 
 def _comments_update(ws: Workspace, thread_id: str, action: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -1716,7 +1868,7 @@ def _comments_update(ws: Workspace, thread_id: str, action: str, body: dict[str,
         raise ApiError(404, str(exc).strip("'\"")) from exc
     except ValueError as exc:
         raise ApiError(400, str(exc)) from exc
-    return {"thread": _thread_out(ws, t)}
+    return {"thread": _thread_out(ws, spec, t)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1886,6 +2038,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/files" and method in ("GET", "HEAD"):
             self.send_json(200, {"root": ws.root.name or str(ws.root), "root_path": str(ws.root), "files": ws.list_files()})
             return
+        if path == "/api/changes" and method in ("GET", "HEAD"):
+            spec = ws.resolve(query.get("path"), suffixes={".tla"})
+            token = ws.changes_token(spec)
+            self.send_json(200, {"token": token, "changed": bool(query.get("since")) and query.get("since") != token})
+            return
         if path == "/api/marks":
             if method in ("GET", "HEAD"):
                 self.send_json(200, _marks_get(ws, query))
@@ -1945,8 +2102,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/analyze" and method == "POST":
             body = self.read_json()
             spec, cfg = ws.spec_and_cfg(body)
-            data, hit = _analyze(ws, spec, cfg)
-            self.send_json(200, {**_public(data), "cached": hit})
+            data, hit = _analyze(ws, spec, cfg, allow_stale=not body.get("fresh"))
+            self.send_json(200, {**_public(data), "cached": hit is not False, "stale": hit == "stale", "token": ws.changes_token(spec)})
             return
         if path == "/api/check" and method == "POST":
             job = _start_check(ws, self.read_json())
@@ -1995,8 +2152,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, _models(ws))
             return
         if path == "/api/review/static" and method == "POST":
-            data, hit = _review_static(ws, self.read_json())
-            self.send_json(200, {**data, "cached": hit})
+            body = self.read_json()
+            data, hit = _review_static(ws, body, allow_stale=True)
+            spec, _ = ws.spec_and_cfg(body)
+            self.send_json(200, {**data, "cached": hit is not False, "stale": hit == "stale", "token": ws.changes_token(spec)})
             return
         if path == "/api/review/run" and method == "POST":
             job = _start_review(ws, self.read_json())
@@ -2088,12 +2247,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, _pcal(ws, self.read_json()))
             return
         if path == "/api/export" and method in ("GET", "HEAD"):
-            spec, cfg = ws.spec_and_cfg({"path": query.get("path"), "cfg": query.get("cfg")})
-            data, _ = _analyze(ws, spec, cfg)
-            if data.get("markdown") is None:
-                raise ApiError(501, data.get("markdown_error") or "Markdown rendering unavailable")
-            payload = data["markdown"].encode("utf-8")
-            name = spec.stem + ".md"
+            kind = query.get("kind") or "review"
+            if kind not in ("review", "reference"):
+                raise ApiError(400, "'kind' must be 'review' or 'reference'")
+            model_view = query.get("cfg") == "@model"
+            spec, cfg = ws.spec_and_cfg({"path": query.get("path"), "cfg": None if model_view else query.get("cfg")})
+            if kind == "reference":
+                data, _ = _analyze(ws, spec, cfg)
+                if data.get("markdown") is None:
+                    raise ApiError(501, data.get("markdown_error") or "Markdown rendering unavailable")
+                payload = data["markdown"].encode("utf-8")
+                name = spec.stem + ".md"
+            else:
+                payload = _review_export(ws, spec, None if model_view or not query.get("cfg") else cfg).encode("utf-8")
+                name = spec.stem + ".review.md"
             self.send_response(200)
             self.send_header("Content-Type", "text/markdown; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))

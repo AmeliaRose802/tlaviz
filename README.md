@@ -148,7 +148,7 @@ diagrams render natively in all three. Rendered examples live in [`docs/examples
 
 | Command | What it does |
 |---|---|
-| `tlaviz review SPEC.tla [--cfg F] [--static] [--all-models] [-o OUT.md] [--timeout S] [--reference LINK] [-q]` | Plain-English reviewer's guide (see above). Runs TLC unless `--static`; `--all-models` checks every `.cfg` next to the spec that fits it and combines them in *What is guaranteed* (with a rules × models table). Exit code 1 if any problem (error finding) is reported. `--reference` links the technical reference. |
+| `tlaviz review SPEC.tla [--cfg F] [--static] [--all-models] [-o OUT.md] [--timeout S] [--reference LINK] [-q]` | Plain-English reviewer's guide (see above). Runs TLC unless `--static`. Without `--cfg` it reviews the model across **all its setups** (every `.cfg` next to the spec that fits it): one guide, guarantees aggregated over the setups (rules × setups table), plus a short section per setup with only its sizes, `<-` replacements, behavior/fairness, stuck-state check, author's note, the rules it checks and its result. `--cfg F` reviews one setup; `--all-setups` (alias `--all-models`) adds the others again. Exit code 1 if any problem (error finding) is reported. `--reference` links the technical reference. |
 | `tlaviz render SPEC.tla [--cfg F] [-o OUT] [--unicode] [--check] [--graph] [--max-states N] [--max-nodes N] [--workers N]` | Render documentation. `OUT` ending in `.md` → one file; any other path → a directory with `index.md`, `actions.md`, `definitions.md`. Default: stdout. `--unicode` shows code as `∧ ∨ ∈ ≜ ⟨ ⟩`; `--check` runs TLC and appends results; `--graph` appends the reachable state graph. |
 | `tlaviz json SPEC.tla [--cfg F] [-o FILE]` | Print the analyzed intermediate representation (IR) as JSON. |
 | `tlaviz check SPEC.tla [--cfg F] [--workers N] [--no-deadlock] [--timeout S] [--markdown] [-q]` | Run TLC, streaming its output to stderr; print a summary and the trace (or Markdown with a trace diagram). |
@@ -202,6 +202,36 @@ TLC text stays available behind **Show TLA+**.
   lasso ("back to state N"), a dashed self-loop means stuttering. The final (bad) state is red.
 * **Reachable state graph** — every state (initial states in green) and transition, when the
   state space is small enough to read.
+
+### Telling tlaviz who owns what
+
+The design picture infers participants from the spec: a constant set such as `Clients` becomes a
+participant when state is a function over it (`nextSeq \in [Clients -> Nat]`) and steps pick a member
+(`\E c \in Clients : Issue(c)`). A single implicit server, or server state indexed by client
+(`amoCache[client]`), cannot be inferred. Say it in a comment on the declaration or definition:
+
+```tla
+VARIABLES
+    \* The server's at-most-once cache, one entry per client.
+    \* @tlaviz owner: Server
+    amoCache
+
+\* @tlaviz actor: Server
+ServerHandle(m) == ...
+```
+
+* `@tlaviz owner: <Name>` on a variable (or above a `VARIABLES` line, for every name in it) and
+  `@tlaviz actor: <Name>` on an action override the inference. `owner: none` means shared state;
+  `actor: none` means the environment (for example message loss).
+* A name that is not a constant set, such as `Server`, creates a participant with that name and no
+  members.
+* Annotations are what the author says, not facts tlaviz checked. They are shown as
+  *author annotation (unverified)*.
+
+Comments work the same way as documentation. A comment directly above a definition, `THEOREM`, `LEMMA`,
+`ASSUME` or `AXIOM` (with no blank line between) describes that item. A comment above `CONSTANTS` or
+`VARIABLES` describes every name in the list that has no comment of its own. A comment followed by a
+blank line is a **section heading** for the definitions below it, not the description of the first one.
 
 ## How correctness is ensured
 

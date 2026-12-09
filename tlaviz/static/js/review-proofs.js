@@ -227,6 +227,12 @@ export function createProofViews(env) {
   }
 
   function theoremCard(t, rep) {
+    const card = theoremCardEl(t, rep);
+    if (env.decorateTheorem && t.name && rep && rep.rel_path) env.decorateTheorem(card, t.name, rep.rel_path);
+    return card;
+  }
+
+  function theoremCardEl(t, rep) {
     const tla = t.tla ? h("details.tla-toggle", h("summary", "Show TLA+"), highlightTla(t.tla)) : null;
     return h("article.rule-card.thm-card", { id: domId("thm", t.name || t.kind), class: t.status === "failed" ? "st-error" : t.status === "proved" ? "st-ok" : t.omitted ? "st-warning" : "" },
       h("div.rule-head", h("span.kind-badge", t.kind), h("h4", t.name || "(unnamed)"), h("span.grow"), statusChip(t.status || (t.omitted ? "omitted" : "not_run"))),

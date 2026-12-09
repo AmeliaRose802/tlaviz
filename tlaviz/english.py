@@ -1223,8 +1223,15 @@ def doc_title(defn: Definition) -> str | None:
     A leading abbreviation label such as ``AMO:`` is dropped when a sentence of
     at least two words follows it (and that sentence is capitalised); otherwise
     the first sentence is returned verbatim."""
-    # Leading list/reference markers like "(1)", "1.", "2)", "-", "*" are not a description.
-    doc = _ENUM_MARKER_RE.sub("", defn.doc or "", count=1).strip()
+    # A leading list marker ("(1) Every ...", "2. Requests ...", "- ok") is not part of the description, but
+    # only when a capitalised sentence follows it; "(1) and (2) together ..." refers to other items, so it is
+    # kept verbatim.
+    doc = (defn.doc or "").strip()
+    m = _ENUM_MARKER_RE.match(doc)
+    if m:
+        rest = doc[m.end():].strip()
+        if not rest or rest[0].isupper():
+            doc = rest
     first = _first_sentence(doc) if doc else None
     if not first or len(re.findall(r"[A-Za-z]{2,}", first)) < 2:
         return None
@@ -1235,6 +1242,36 @@ def doc_title(defn: Definition) -> str | None:
     return first
 
 
+def _refinement_headline(spec: SpecIR, name: str) -> str | None:
+    """Sentence for a refinement claim such as ``RefinesX == Abstract!Spec`` (None if ``name`` is not one).
+
+    States what the claim means and, from the mapping itself, how many of the simple spec's variables are
+    computed from this model's state (a variable mapped to an expression that reads no state can never change)."""
+    try:
+        from .refinement import refinements
+        refs = refinements(spec)
+    except Exception:  # pragma: no cover - refinement analysis unavailable
+        return None
+    for r in refs:
+        if name not in r.claim_definitions:
+            continue
+        variables = [m for m in r.mapping if m.kind == "variable"]
+        sentence = (f"Every behavior of this model, seen through the mapping {{{{def:{r.instance_name}}}}}, is a "
+                    f"behavior that the simpler spec {r.abstract_module} allows.") if r.instance_name else (
+                    f"Every behavior of this model is a behavior that the simpler spec {r.abstract_module} allows.")
+        frozen = [m for m in variables if not m.impl_variables]
+        if variables and len(frozen) == len(variables):
+            targets = sorted({" ".join(m.tla.split()) for m in frozen})
+            what = f"`{targets[0]}`" if len(targets) == 1 else "expressions that read no state"
+            sentence += (f" But all {len(variables)} of its variables are mapped to {what}, so under this mapping "
+                         f"{r.abstract_module} can never change.")
+        elif frozen:
+            sentence += (f" {len(frozen)} of its {len(variables)} variables are mapped to expressions that read no "
+                         f"state ({', '.join(m.abstract_name for m in frozen)}), so they can never change.")
+        return sentence
+    return None
+
+
 def rule_headline(spec: SpecIR, name: str) -> str:
     """One plain-English sentence summarising rule ``name`` for card titles (markup allowed).
 
@@ -1242,6 +1279,9 @@ def rule_headline(spec: SpecIR, name: str) -> str:
     displayed characters with no code fallback; otherwise the rule's name split
     into words ("At most once").  Never a truncated part of a longer explanation."""
     found = _find_def(spec, name)
+    claim = _refinement_headline(spec, name) if found is not None else None
+    if claim:
+        return claim
     if found is not None and not found[2].params:
         p = explain_definition(spec, name)
         if not p.children and not p.fallback and rendered_len(p.text) <= FLAT_LIMIT:

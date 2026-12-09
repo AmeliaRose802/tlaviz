@@ -488,6 +488,7 @@ def design_model(spec: SpecIR) -> DesignModel:
             writes=sorted(set(d.vars_primed) - channel_vars),
             reads=sorted(d.vars_read),
             kind="step" if actor else "environment",
+            actor_evidence=next(c[2] for c in cands if (c[0], c[1]) == uniq[0]) if actor else "",
         )
         roles.append(role)
 
@@ -510,6 +511,44 @@ def design_model(spec: SpecIR) -> DesignModel:
     for r in roles:
         if r.actor is not None:
             r.actor = used_domains[r.actor][0]
+
+    # ---- author annotations (\* @tlaviz actor: X / @tlaviz owner: X) win over inference ----------
+    ANN = "author annotation (unverified)"
+    var_ann: dict[str, str] = {}
+    ann_order: list[tuple[tuple, str]] = []
+    for m in spec.modules.values():
+        if m.name not in D.visible:
+            continue
+        for v in m.variables:
+            if v.owner_annotation:
+                var_ann[v.name] = v.owner_annotation
+                ann_order.append(((v.loc.file, v.loc.line, v.loc.col), v.owner_annotation))
+    act_ann = {d.name: d.actor_annotation for _u, d in actions if d.actor_annotation}
+    for _u, d in actions:
+        if d.actor_annotation:
+            ann_order.append(((d.loc.file, d.loc.line, d.loc.col), d.actor_annotation))
+    for r in roles:
+        a = act_ann.get(r.action)
+        if a is None:
+            continue
+        if a.lower() == "none":
+            r.actor, r.actor_param, r.kind = None, None, "environment"
+        else:
+            if r.actor != a:
+                r.actor, r.actor_param = a, None
+            r.kind = "step"
+        r.actor_evidence = ANN
+    set_names = const_names | set(D.domain_names.values())
+    if var_ann or act_ann:
+        known = {a.name for a in actors}
+        for _pos, name in sorted(ann_order):
+            if name.lower() == "none" or name in known:
+                continue
+            known.add(name)
+            members: list[str] = []
+            if name in set_names and model is not None and name in model.constants:
+                members = _set_items(model.constants[name]) or []
+            actors.append(Actor(name=name, members=members, evidence=ANN))
     actor_names = {a.name for a in actors}
 
     # ---- state pieces ----------------------------------------------------------------------
@@ -520,11 +559,16 @@ def design_model(spec: SpecIR) -> DesignModel:
     state: list[StatePiece] = []
     for v in D.variables:
         owner = None
-        if v in fn_domain:
-            key, dname, _ev = fn_domain[v]
+        owner_ev = ""
+        if v in var_ann:
+            owner = None if var_ann[v].lower() == "none" else var_ann[v]
+            owner_ev = ANN
+        elif v in fn_domain:
+            key, dname, fev = fn_domain[v]
             name = used_domains.get(key, (None,))[0]
             if name in actor_names:
                 owner = name
+                owner_ev = fev
         checked_by = sorted(
             d.name for _u, d in sorted(ctx.defs.items())
             if d.name in checked and ir.ROLE_TYPE_INVARIANT not in d.roles
@@ -538,9 +582,14 @@ def design_model(spec: SpecIR) -> DesignModel:
             modified_by=sorted(d.name for _u, d in actions if v in d.vars_primed),
             read_by=sorted(d.name for _u, d in actions if v in d.vars_read),
             is_channel=v in channel_vars,
+            owner_evidence=owner_ev,
         ))
         if v not in fn_domain and v not in channel_vars and s is not None and s.type_prose is None:
             dm.notes.append(f"The type of {v} is not given by a type invariant.")
+    if var_ann or act_ann:
+        # inferred participants left with nothing to do or own after the annotations
+        busy = {r.actor for r in roles} | {p.owner for p in state}
+        actors = [a for a in actors if a.evidence == ANN or a.name in busy]
     dm.actors = actors
     dm.state = state
     dm.channels = channels

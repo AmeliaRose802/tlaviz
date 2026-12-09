@@ -51,7 +51,8 @@ def _cfg_fits(cfg, defined: set[str], constants: set[str]) -> bool:
     named = [cfg.init, cfg.next, cfg.specification] + cfg.invariants + cfg.properties + cfg.constraints
     if any(n and n not in defined and "!" not in n for n in named):
         return False
-    return all(c in constants for c in list(cfg.constants) + list(cfg.overrides))
+    # `<-` may replace a definition as well as a constant.
+    return all(c in constants for c in cfg.constants) and all(c in constants or c in defined for c in cfg.overrides)
 
 
 def refinements(spec: SpecIR, *, spec_dir: str | None = None) -> list[Refinement]:

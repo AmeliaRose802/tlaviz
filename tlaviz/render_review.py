@@ -32,7 +32,7 @@ from tlaviz.ir import (
 )
 from tlaviz.friendly import LEGEND as VALUE_LEGEND
 from tlaviz.friendly import friendly_type, friendly_value, model_value_sets
-from tlaviz.render_md import alert, code, fence, table
+from tlaviz.render_md import alert, code, doc_markdown_lines, fence, table
 from tlaviz.results import TLCResult
 from tlaviz.review_types import (
     ActionSummary,
@@ -604,30 +604,17 @@ class _Guide:
         """The spec's own comment, clearly labelled as unverified (it may be AI-written and wrong)."""
         if not doc:
             return []
-        # Keep the comment's own paragraphs and bullet points; join wrapped lines.
-        paras: list[str] = []
-        for line in doc.replace("\r", "").split("\n"):
-            text = line.strip()
-            if not text:
-                if paras and paras[-1]:
-                    paras.append("")
-                continue
-            if re.match(r"^([-*+]|\d+[.)])\s", text) or not paras or not paras[-1]:
-                paras.append(text)
-            else:
-                paras[-1] += " " + text
-        paras = [p for p in paras if p]
-        out = ["> 💬 *Comment in the spec (written by its author, not verified):* " + self._note_line(paras[0])]
-        for p in paras[1:]:
-            out.append(">")
-            out.append("> " + self._note_line(p))
+        # Keep the comment's own paragraphs and list items (same rules as the technical docs).
+        lines = doc_markdown_lines(doc, self.md)
+        head = "> 💬 *Comment in the spec (written by its author, not verified):*"
+        if lines and not lines[0].startswith(("- ", "1.")) and not re.match(r"^\d+\. ", lines[0]):
+            out = [head + " " + lines[0]]
+            rest = lines[1:]
+        else:
+            out = [head, ">"]
+            rest = lines
+        out += [("> " + line) if line else ">" for line in rest]
         return out + [""]
-
-    def _note_line(self, text: str) -> str:
-        m = re.match(r"^([-*+]|\d+[.)])\s+(.*)$", text)
-        if m:
-            return "• " + self.md(m.group(2))
-        return self.md(text)
 
     def helper_terms(self, d: Definition) -> list[str]:
         """Links to the "Terms used" entries of the definitions this one refers to directly."""
@@ -671,7 +658,11 @@ class _Guide:
 
     @staticmethod
     def first_sentence(doc: str) -> str:
-        text = " ".join(doc.split())
+        blocks = doc_markdown_lines(doc, lambda t: t)
+        text = blocks[0] if blocks else ""
+        if re.match(r"^(-|\d+\.) ", text):  # the comment starts with a list: no title sentence
+            return ""
+        text = " ".join(text.split())
         m = re.match(r"^(.+?[.!?])(\s|$)", text)
         return (m.group(1) if m else text).rstrip(".")
 
@@ -698,13 +689,20 @@ class _Guide:
         """The author's description (first sentence of the comment) or None, via english.doc_title."""
         if d is None or not d.doc:
             return None
+        if not self.first_sentence(d.doc):
+            return None  # the comment starts with a list: no one-line description
         mod = _english()
         fn = getattr(mod, "doc_title", None) if mod else None
         if fn is not None:
             try:
-                return fn(d)
+                title = fn(d)
             except Exception:  # pragma: no cover
                 return None
+            own = self.first_sentence(d.doc)
+            if title and own and len(" ".join(title.split())) > len(own) + 1 and \
+                    any(re.match(r"^(-|\d+\.) ", b) for b in doc_markdown_lines(d.doc, lambda t: t)):
+                return own  # never run a list's items into the title
+            return title
         return self.first_sentence(d.doc)
 
     def checks_text(self, name: str) -> str | None:
@@ -730,10 +728,11 @@ class _Guide:
         """The author's full comment when it says more than the description line."""
         if d is None or not d.doc:
             return []
-        title = self.author_title(d) or ""
-        full = " ".join(d.doc.split())
-        rest = full.replace(" ".join(title.split()), "", 1).strip(" .:")
-        return self.author_note(d.doc) if rest else []
+        title = " ".join((self.author_title(d) or "").split()).rstrip(".")
+        blocks = [b for b in doc_markdown_lines(d.doc, lambda t: t) if b]
+        if len(blocks) > 1 or " ".join(blocks[0].split()).rstrip(".") != title if blocks else False:
+            return self.author_note(d.doc)
+        return []
 
     _SHORT_STATUS = [("❌", "❌ Broken"), ("✅", "✅ Checked"), ("⏳", "⏳ Not checked yet"),
                      ("⚠️ **Never", "⚪ Never checked"), ("⚠️ **Not broken", "🟡 Not broken before the check stopped"),
@@ -836,6 +835,8 @@ class _Guide:
             sections.append(("Proofs", "proofs"))
         if self.violation_trace():
             sections.append(("What went wrong", "wrong"))
+        if len(self._setup_paths()) >= 2:
+            sections.append(("The setups one by one", "setup-details"))
         sections += [("What this check does not cover", "limits"), ("All findings", "findings")]
         if has_terms:
             sections.append(("Terms used", "terms"))
@@ -1351,6 +1352,7 @@ class _Guide:
         anchor = self._thm_anchor(th)
         out = [f'#### <a id="{anchor}"></a>📜 {code(name)} <sub>{_plain(th.kind.lower())}</sub>', ""]
         out += [self.theorem_status(rep, th), ""]
+        out += self.author_note(getattr(th, "doc", None))
         if th.statement is not None:
             out += ["**Claims:**", "", self.prose(th.statement), ""]
         out += self.theorem_refers(rep, th)
@@ -1581,22 +1583,16 @@ class _Guide:
             behavior = code(st.behavior) + (" with fairness" if st.fairness else (" (no fairness)" if st.fairness is False else ""))
             checked = len(set(st.invariants + st.properties))
             result = self._setup_result(st, gr)
-            rows.append([f"**{_plain(self.setup_label(st.cfg))}**<br>{code(_basename_of(st.cfg))}",
+            rows.append([f"[**{_plain(self.setup_label(st.cfg))}**](#setup-{_slug(self.setup_label(st.cfg))})<br>{code(_basename_of(st.cfg))}",
                          "<br>".join(diff) or "—", behavior, "✅" if st.deadlock_checked else "❌ off",
                          f"{checked}/{len(all_rules)}", result])
         out += table(["Setup", "Differing sizes", "Behavior", "Stuck-state check", "Rules checked", "Result"], rows) + [""]
-        for st in setups:
-            if not (st.differences or st.note):
-                continue
-            out += [f"**{_plain(self.setup_label(st.cfg))}:**", ""]
-            if st.note:
-                out += ["> 💬 *Author's note (unverified):* " + self.md(st.note), ""]
-            out += [f"- {self.md(d)}" for d in st.differences] + [""]
+        out += ["Each setup is described in [The setups one by one](#setup-details).", ""]
         return out
 
     def _setup_result(self, st, gr) -> str:
         rep = (self._all_reports or {}).get(_basename_of(st.cfg))
-        tlc = getattr(rep, "tlc", rep) if rep is not None else None
+        tlc = _tlc_of(rep)
         if tlc is None or not hasattr(tlc, "status"):
             return "⏳ not run"
         n = tlc.stats.distinct if tlc.stats else None
@@ -1606,6 +1602,69 @@ class _Guide:
             return "❌ " + {"invariant_violated": "rule broken", "property_violated": "promise broken",
                             "deadlock": "gets stuck"}[tlc.status] + (f": {code(tlc.violated)}" if tlc.violated else "")
         return f"⚠️ {_plain(tlc.status)}"
+
+
+    def setup_sections(self) -> list[str]:
+        """One short section per setup (only its parameters, checks and result - no rule cards)."""
+        paths = self._setup_paths()
+        if len(paths) < 2:
+            return []
+        setups = self._compare_setups(paths)
+        if not setups:
+            return []
+        primary = _basename_of(self.spec.model.path) if self.spec.model and self.spec.model.path else None
+        out = ['## <a id="setup-details"></a>The setups one by one', ""]
+        out += ["What each setup (`.cfg` file) chooses and what it found. The rules and steps themselves are "
+                "described once, above; the names below link to them.", ""]
+        for st in setups:
+            out += self.setup_detail(st, is_primary=_basename_of(st.cfg) == primary)
+        return out
+
+    def setup_detail(self, st, *, is_primary: bool) -> list[str]:
+        label = self.setup_label(st.cfg)
+        cfg = _basename_of(st.cfg)
+        out = [f'### <a id="setup-{_slug(label)}"></a>Setup **{_plain(label)}** ({code(cfg)})'
+               + (" — *the setup this guide was written for*" if is_primary else ""), ""]
+        if st.note:
+            out += ["> 💬 *Author's note (unverified):* " + self.md(st.note), ""]
+        rows = []
+        for c in st.constants:
+            if c.value.startswith("<-"):
+                target = c.value[2:].strip()
+                value = "replaced by " + self.name_link("def", target)
+            else:
+                value = code(c.value) + (f" — {_plain(c.phrase)}" if c.phrase and c.phrase != c.value else "")
+            rows.append([code(c.name) + (" ✱" if c.differs else ""), value])
+        if rows:
+            out += ["**Sizes and values** (✱ = differs between setups):", ""]
+            out += table(["Constant", "Value"], rows) + [""]
+        fair = {True: " with fairness assumptions", False: " without fairness"}.get(st.fairness, "")
+        facts = [f"**Behavior explored:** {code(st.behavior)}{fair}",
+                 "**Stuck states:** " + ("checked" if st.deadlock_checked else "**not** checked (deadlock checking is off)")]
+        if st.constraints:
+            facts.append("**Exploration limited by:** " + ", ".join(self.name_link("def", c) for c in st.constraints))
+        if st.symmetry:
+            facts.append("**Symmetry:** " + self.name_link("def", st.symmetry))
+        rules = list(dict.fromkeys(st.invariants + st.properties))
+        facts.append("**Checks:** " + (", ".join(self.name_link("def", r) for r in rules) if rules else "*no rules*"))
+        out += [f"- {f}" for f in facts] + [""]
+        for e in st.errors:
+            out += [f"⚠️ {_plain(e)}", ""]
+        out += ["**Result:** " + self._setup_result(st, self.guarantee_report()), ""]
+        rep = (self._all_reports or {}).get(cfg)
+        tlc = _tlc_of(rep)
+        if tlc is not None and tlc.trace and tlc.status in ("invariant_violated", "property_violated", "deadlock"):
+            if is_primary and self.violation_trace() is not None:
+                out += ["See [What went wrong](#wrong) for the full story.", ""]
+            else:
+                with self.annotating():
+                    out += [f"<details><summary>What went wrong in setup {_plain(label)}</summary>", "",
+                            self._numbered(narrate_trace(self.spec, tlc)), ""]
+                    what = {"invariant_violated": f"Then the rule {self.name_link('def', tlc.violated or '?')} is false.",
+                            "property_violated": f"The promise {self.name_link('def', tlc.violated or '?')} is never fulfilled.",
+                            "deadlock": "Then no step is possible: the system is stuck."}[tlc.status]
+                    out += [f"**{what}**", "", "</details>", ""]
+        return out
 
     # -- guarantees -------------------------------------------------------------------
     _BADGES = {
@@ -2413,7 +2472,7 @@ class _Guide:
                     (self.refinement_section, False), (self.design_section, True), (self.describes, False),
                     (self.always, False), (self.mutations_section, True), (self.happen, False),
                     (self.eventually, False), (self.proofs_section, True), (self.wrong, True),
-                    (self.limits, False), (self.all_findings, True)]
+                    (self.setup_sections, True), (self.limits, False), (self.all_findings, True)]
         body: list[str] = []
         for build, narrative in sections:
             self._mentioned = set()
@@ -2427,6 +2486,29 @@ class _Guide:
         text = "\n".join(parts)
         text = re.sub(r"\n{3,}", "\n\n", text)
         return text.strip("\n") + "\n"
+
+
+def _tlc_of(rep) -> TLCResult | None:
+    """The TLC result of a ReviewReport, a plain TLCResult, or None."""
+    if rep is None:
+        return None
+    if isinstance(rep, TLCResult):
+        return rep
+    return getattr(rep, "tlc", None)
+
+
+def _primary_report(spec: SpecIR, all_reports: dict) -> ReviewReport | None:
+    """The reviewed setup's entry of ``all_reports`` as a ReviewReport (a plain TLCResult is
+    wrapped, keeping the static findings so nothing the quick checks found is lost)."""
+    cfg = _basename_of(spec.model.path) if spec.model is not None and spec.model.path else None
+    entry = all_reports.get(cfg) if cfg else None
+    if entry is None:
+        return None
+    if isinstance(entry, TLCResult):
+        root = spec.root_module
+        return ReviewReport(spec_path=root.path if root is not None and root.path else spec.root + ".tla",
+                            cfg_path=spec.model.path, findings=_static_findings(spec), tlc=entry)
+    return entry
 
 
 def review_findings(spec: SpecIR, report: ReviewReport | None = None) -> list[Finding]:
@@ -2447,7 +2529,11 @@ def render_review_markdown(spec: SpecIR, report: ReviewReport | None = None, *,
     action occurs) and ``lifecycles`` default to ``report.tour`` / ``report.lifecycles``
     when the report has them.  ``all_reports`` (cfg file → ReviewReport, for every model of the
     spec) and ``guarantee_report`` (a precomputed GuaranteeReport) feed "What is guaranteed".
+    ``all_reports`` values may also be plain ``TLCResult``s (a model check without the full
+    review) or ``None`` (not run); the reviewed setup's entry is used when ``report`` is None.
     """
+    if report is None and all_reports:
+        report = _primary_report(spec, all_reports)
     g = _Guide(spec, report, reference_link)
     g._design = design
     g._tour = tour if tour is not None else getattr(report, "tour", None)

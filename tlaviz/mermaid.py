@@ -113,23 +113,33 @@ def _all_definitions(spec: SpecIR) -> list[tuple[str, Definition]]:
     return out
 
 
-def _module_order(spec: SpecIR) -> list[str]:
-    """Root module first, then the other user modules in dependency (BFS) order."""
+def own_modules(spec: SpecIR) -> list[str]:
+    """The model's own modules: the root plus every user module it EXTENDS (transitively), root
+    first, breadth-first in EXTENDS order.  Modules that are only INSTANCEd describe *other*
+    systems (e.g. the simple spec of a refinement): their variables, actions and rules are not
+    part of this model's state.  Same rule as ``ownModules()`` in the web UI."""
     order: list[str] = []
-    if spec.root in spec.modules:
-        order.append(spec.root)
-    queue = list(order)
+    queue = [spec.root] if spec.root in spec.modules else []
     while queue:
         cur = queue.pop(0)
-        for src, dst, _kind in sorted(spec.module_edges):
-            if src == cur and dst in spec.modules and dst not in order:
-                order.append(dst)
-                queue.append(dst)
-    order.extend(sorted(m for m in spec.modules if m not in order))
+        if cur in order or cur not in spec.modules:
+            continue
+        order.append(cur)
+        queue.extend(e for e in spec.modules[cur].extends if e in spec.modules and e not in order)
     return order
 
 
-# Action kinds, straight from the analyzer's roles.
+def instanced_modules(spec: SpecIR) -> list[str]:
+    """User modules that are only used through INSTANCE (not part of the model's own state)."""
+    own = set(own_modules(spec))
+    return sorted(m for m in spec.modules if m not in own)
+
+
+def _module_order(spec: SpecIR) -> list[str]:
+    """The model's own modules (see :func:`own_modules`)."""
+    return own_modules(spec)
+
+
 ACTION_STEP = ROLE_ACTION  # performs a step itself (e.g. ``a1(self)``)
 ACTION_GROUP = ROLE_ACTION_GROUP  # a choice among other actions (e.g. ``proc(self)``)
 ACTION_FRAGMENT = ROLE_ACTION_FRAGMENT  # used only inside actions (e.g. ``ApplyWrite(g, r)``)
@@ -180,11 +190,26 @@ def _variable_names(spec: SpecIR) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def module_graph(spec: SpecIR) -> str | None:
-    """EXTENDS (solid) / INSTANCE (dashed) edges between modules."""
+def module_graph(spec: SpecIR, *, refinements: list | None = None) -> str | None:
+    """EXTENDS (solid) / INSTANCE (dashed) edges between modules.
+
+    An INSTANCE that a definition claims the model refines (``Claim == Inst!Spec``) is drawn as a thick
+    "behaves like" edge naming the claim and what checks it - a one-way relation (every behavior of this
+    model, seen through the mapping, is allowed by the simpler spec), never an equivalence."""
     edges = sorted(set(spec.module_edges))
     if not edges:
         return None
+    if refinements is None:
+        try:
+            from .refinement import refinements as _find
+
+            refinements = _find(spec)
+        except Exception:  # pragma: no cover - refinement analysis unavailable
+            refinements = []
+    claims: dict[tuple[str, str], list] = {}
+    for r in refinements or []:
+        if r.claim_definitions:
+            claims.setdefault((r.impl_module, r.abstract_module), []).append(r)
     ids = IdMaker()
     nodes: list[str] = []
     for src, dst, _ in edges:
@@ -196,14 +221,34 @@ def module_graph(spec: SpecIR) -> str | None:
     for m in nodes:
         cls = "root" if m == spec.root else ("std" if m in std and m not in spec.modules else "user")
         lines.append(f'    {ids("mod", m)}["{esc(m)}"]:::{cls}')
+    link = 0
+    claim_links: list[int] = []
     for src, dst, kind in edges:
-        arrow = "-->" if kind == "extends" else "-.->"
-        lines.append(f'    {ids("mod", src)} {arrow}|"{esc(kind.upper())}"| {ids("mod", dst)}')
+        rs = claims.get((src, dst)) if kind == "instance" else None
+        if rs:
+            names = ", ".join(n for r in rs for n in r.claim_definitions)
+            setups = sorted({c for r in rs for c in r.checked_by_cfg})
+            theorems = sorted({t for r in rs for t in r.checked_by_theorem})
+            if theorems:
+                how = "proof " + ", ".join(theorems)
+            elif setups:
+                how = f"checked in {len(setups)} setup{'s' if len(setups) != 1 else ''}"
+            else:
+                how = "not checked by anything"
+            label = f"behaves like (claim {names}; {how})"
+            lines.append(f'    {ids("mod", src)} ==>|"{esc(label)}"| {ids("mod", dst)}')
+            claim_links.append(link)
+        else:
+            arrow = "-->" if kind == "extends" else "-.->"
+            lines.append(f'    {ids("mod", src)} {arrow}|"{esc(kind.upper())}"| {ids("mod", dst)}')
+        link += 1
     lines += [
         "    classDef root fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#1e3a8a",
         "    classDef user fill:#ecfdf5,stroke:#047857,color:#064e3b",
         "    classDef std fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:4 3,color:#4b5563",
     ]
+    for i in claim_links:
+        lines.append(f"    linkStyle {i} stroke:#7c3aed,stroke-width:3px")
     return "\n".join(lines)
 
 
@@ -318,12 +363,60 @@ def plain_bounds(text: str) -> list[tuple[list[str], str]] | None:
     return out
 
 
+_NAME_RE = r"[A-Za-z_][A-Za-z0-9_]*"
+
+
+def plain_set(text: str) -> str:
+    """Words for simple set expressions over plain names; anything else is returned verbatim.
+
+    ``A \\cup B \\cup C`` -> "A, B or C" (union: in any of them), ``A \\cap B`` -> "both A and B",
+    ``A \\ B`` -> "A except B", ``a..b`` -> "the numbers a to b"."""
+    t = " ".join(text.split())
+    parts = [x.strip() for x in re.split(r"\\(?:cup|union)(?![A-Za-z0-9_])", t)]
+    if len(parts) > 1 and all(re.fullmatch(_NAME_RE, x) for x in parts):
+        return ", ".join(parts[:-1]) + " or " + parts[-1]
+    parts = [x.strip() for x in re.split(r"\\(?:cap|intersect)(?![A-Za-z0-9_])", t)]
+    if len(parts) == 2 and all(re.fullmatch(_NAME_RE, x) for x in parts):
+        return f"the ones in both {parts[0]} and {parts[1]}"
+    m = re.fullmatch(rf"({_NAME_RE})\s*\\\s*({_NAME_RE})", t)
+    if m:
+        return f"{m.group(1)} except {m.group(2)}"
+    m = re.fullmatch(r"(-?\w+)\s*\.\.\s*(-?\w+)", t)
+    if m:
+        return f"the numbers {m.group(1)} to {m.group(2)}"
+    # Picking from a union = picking from any of its parts, whatever they are; split only at the top level.
+    top = _split_top_level_op(t, ("\\cup", "\\union"))
+    if len(top) > 1:
+        return ", ".join(top[:-1]) + " or " + top[-1]
+    return t
+
+
+def _split_top_level_op(text: str, ops: tuple[str, ...]) -> list[str]:
+    parts, depth, cur, i = [], 0, [], 0
+    while i < len(text):
+        if text[i] in "([{":
+            depth += 1
+        elif text[i] in ")]}":
+            depth -= 1
+        op = next((o for o in ops if depth == 0 and text.startswith(o, i)
+                   and not (i + len(o) < len(text) and (text[i + len(o)].isalnum() or text[i + len(o)] == "_"))), None)
+        if op:
+            parts.append("".join(cur).strip())
+            cur = []
+            i += len(op)
+            continue
+        cur.append(text[i])
+        i += 1
+    parts.append("".join(cur).strip())
+    return parts if all(parts) else [text]
+
+
 def bounds_phrase(text: str) -> str:
     """Plain-English text for a choice point, e.g. "pick any v from Values" (no math symbols)."""
     parsed = plain_bounds(text)
     if parsed is None:
         return "pick values: " + " ".join(text.split())
-    return "pick any " + " and ".join(", ".join(names) + " from " + s for names, s in parsed)
+    return "pick any " + " and ".join(", ".join(names) + " from " + plain_set(s) for names, s in parsed)
 
 
 def next_tree(spec: SpecIR, *, max_nodes: int = 120) -> str | None:

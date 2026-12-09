@@ -56,7 +56,8 @@ class Prose:
     # Logical role of this node so renderers can lay it out unambiguously (if/then blocks, and/or lists):
     #   "if" (children = [condition, consequence], consequence node has role "then"), "then", "else",
     #   "all" (every child must hold), "any" (at least one child holds), "forall", "exists", "not",
-    #   "case", "let", or None for a plain sentence.
+    #   "case", "let", "doc" (the author's comment about the parent, unverified - e.g. the last child
+    #   of an assumption in ProofReport.assumptions), or None for a plain sentence.
     role: str | None = None
 
 
@@ -172,6 +173,7 @@ class TheoremSummary:
     has_proof: bool = False
     omitted: bool = False  # PROOF OMITTED / OMITTED anywhere inside
     status: str | None = None  # "proved" | "failed" | "partial" | "omitted" | "not_run" | "unknown"
+    doc: str | None = None  # the author's comment above the statement (unverified)
 
 
 @dataclass
@@ -285,6 +287,9 @@ class StatePiece:
     modified_by: list[str] = field(default_factory=list)
     read_by: list[str] = field(default_factory=list)
     is_channel: bool = False
+    # why ``owner`` is what it is: "nextSeq is a function over Clients (TypeOK)" or
+    # "author annotation (unverified)" for ``\* @tlaviz owner: ...``
+    owner_evidence: str = ""
 
 
 @dataclass
@@ -311,6 +316,7 @@ class ActionRole:
     writes: list[str] = field(default_factory=list)  # non-channel variables it may modify
     reads: list[str] = field(default_factory=list)
     kind: str = "step"  # "step" | "environment" (no actor, e.g. message loss) - deterministic: no actor found
+    actor_evidence: str = ""  # why ``actor``: inference evidence or "author annotation (unverified)"
 
 
 @dataclass
@@ -442,6 +448,9 @@ class Evidence:
     states: int | None = None
     scope: list[Prose] = field(default_factory=list)  # sizes used for model checks ("1 client (c1), 1 key (k1)")
     via: str | None = None  # how the proof covers it, e.g. "IndInv includes TypeOK" / "theorem Safety states it"
+    # Compact one-line sizes of the setup (only constants that are sets or numbers), e.g.
+    # "Groups g1, g2 · Shards s1 · Keys k1 · MaxSeq 4"; the full list stays in ``scope``.
+    sizes: str = ""
 
 
 @dataclass

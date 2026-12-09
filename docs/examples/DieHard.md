@@ -47,8 +47,8 @@ flowchart BT
 
 | Variable | Description | ✏️ May be modified by | 👁 Read by |
 |---|---|---|---|
-| <a id="var-big"></a>`big` |  | [`FillBig`](#def-FillBig), [`EmptyBig`](#def-EmptyBig), [`SmallToBig`](#def-SmallToBig), [`BigToSmall`](#def-BigToSmall) | [`SmallToBig`](#def-SmallToBig), [`BigToSmall`](#def-BigToSmall) |
-| <a id="var-small"></a>`small` |  | [`FillSmall`](#def-FillSmall), [`EmptySmall`](#def-EmptySmall), [`SmallToBig`](#def-SmallToBig), [`BigToSmall`](#def-BigToSmall) | [`SmallToBig`](#def-SmallToBig), [`BigToSmall`](#def-BigToSmall) |
+| <a id="var-big"></a>`big` | A classic puzzle | [`FillBig`](#def-FillBig), [`EmptyBig`](#def-EmptyBig), [`SmallToBig`](#def-SmallToBig), [`BigToSmall`](#def-BigToSmall) | [`SmallToBig`](#def-SmallToBig), [`BigToSmall`](#def-BigToSmall) |
+| <a id="var-small"></a>`small` | A classic puzzle | [`FillSmall`](#def-FillSmall), [`EmptySmall`](#def-EmptySmall), [`SmallToBig`](#def-SmallToBig), [`BigToSmall`](#def-BigToSmall) | [`SmallToBig`](#def-SmallToBig), [`BigToSmall`](#def-BigToSmall) |
 
 ## <a id="sec-behavior"></a>Behavior: initial state, next-state relation and spec
 
@@ -346,7 +346,7 @@ flowchart LR
 
 | States generated | Distinct states | Left on queue | Search depth | Duration |
 |---:|---:|---:|---:|---:|
-| 73 | 14 | 1 | 7 | 1.2 s |
+| 73 | 14 | 1 | 7 | 901 ms |
 
 ### Counterexample (7 states)
 

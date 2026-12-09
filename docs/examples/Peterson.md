@@ -524,7 +524,7 @@ flowchart LR
 
 | States generated | Distinct states | Left on queue | Search depth | Duration |
 |---:|---:|---:|---:|---:|
-| 77 | 42 | 0 | 11 | 1.6 s |
+| 77 | 42 | 0 | 11 | 1.1 s |
 
 ### Coverage
 

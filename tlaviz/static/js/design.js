@@ -2,8 +2,9 @@
 // (tlaviz/review_types.py) - actor boxes holding their state chips, channel pipes and
 // step arrows - plus an animated replay of real runs driven by TraceEvents.
 import { h, clear, append } from "./util.js";
+import { post } from "./api.js";
 import { formatValue } from "./values.js";
-import { renderProse, refChip } from "./prose.js";
+import { renderProse, refChip, openPopover } from "./prose.js";
 import { stepLink } from "./step-popover.js";
 
 const NS = "http://www.w3.org/2000/svg";
@@ -73,6 +74,42 @@ export function isLossStep(r) {
 }
 
 const READS_KEY = "tlaviz.design.reads";
+const CHIP_LIMIT = 6; // state chips shown per box before "+N more"
+const STEP_LIMIT = 6; // step chips shown per box before grouping / "+N more"
+const SHARED_LIMIT = 12; // the shared state box is wide: show a little more
+const AGG_MIN = 4; // this many steps with the same box, target and kind share one arrow
+const FOCUS_MAX = 10; // in focus mode, expand an aggregated arrow into single-step arrows up to this many
+
+/** Steps of one box grouped by the channels they use (deterministic): [{label, steps}] in first-appearance order. */
+export function groupSteps(steps, channelNames) {
+  const groups = new Map();
+  for (const r of steps) {
+    const chans = [...new Set([...(r.sends || []), ...(r.receives || []), ...(r.removes || [])].filter((c) => channelNames.has(c)))].sort();
+    const key = chans.join("/");
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  const out = [...groups.entries()].filter(([k]) => k).map(([k, list]) => ({ label: `steps on ${k}`, steps: list }));
+  if (groups.has("")) out.push({ label: out.length ? "other steps" : "steps", steps: groups.get("") });
+  return out;
+}
+
+/** Variables checked by an always-true rule in some setup of the model other than `cfg` (from /api/guarantees). */
+export function checkedElsewhere(G, cfg) {
+  const vars = new Set();
+  const bySetup = new Map();
+  const unlisted = [];
+  for (const g of (G && G.guarantees) || []) {
+    if (g.kind !== "invariant" && g.kind !== "type") continue;
+    const row = (G.matrix || {})[g.name] || {};
+    if (Object.values(row).every((s) => s === "not_listed")) unlisted.push(g.name);
+    const setups = Object.keys(row).filter((c) => c !== cfg && row[c] !== "not_listed");
+    if (!setups.length) continue;
+    for (const v of g.reads || []) vars.add(v);
+    for (const c of setups) { if (!bySetup.has(c)) bySetup.set(c, []); bySetup.get(c).push(g.name); }
+  }
+  return { vars, bySetup, unlisted };
+}
 
 /**
  * opts: {design, ctx}
@@ -93,8 +130,17 @@ export function createWhiteboard({ design, ctx }) {
   const lossByChan = new Map();
   for (const r of loss) for (const c of r.removes) { if (!lossByChan.has(c)) lossByChan.set(c, []); lossByChan.get(c).push(r.action); }
   const boxSteps = design.actions.filter((r) => !(r.actor && actorNames.has(r.actor)) && !isLossStep(r));
+  // Steps not tied to a participant that use no channel: one shared box when there are many.
+  const writeOnly = boxSteps.filter((r) => ![...(r.sends || []), ...(r.receives || []), ...(r.removes || [])].some((c) => channels.has(c)));
+  const envGrouped = new Set(writeOnly.length > (solo ? 6 : 3) ? writeOnly.map((r) => r.action) : []);
+  const boxKeyOf = (r) => (r.actor && actorNames.has(r.actor) ? r.actor : envGrouped.has(r.action) ? "envgroup" : `step:${r.action}`);
   const sharedVars = new Set(design.state.filter((p) => !p.is_channel && !channels.has(p.variable) && !(p.owner && actorNames.has(p.owner))).map((p) => p.variable));
   let showReads = localStorage.getItem(READS_KEY) === "1";
+  const channelNames = new Set(channels.keys());
+  // Coverage of the CURRENT setup: if it checks no always-true rule, chips are neutral (see coverage below).
+  const app = window.tlaviz || null;
+  let model = null; // the analysed model config of the current setup (app.ir.model), once known
+  const cov = { none: false, elsewhere: null, bySetup: null, labels: {} };
 
   const chipEls = new Map(); // variable -> chip
   const stepEls = new Map(); // action -> [elements] (pills, step boxes, loss annotations)
@@ -117,17 +163,72 @@ export function createWhiteboard({ design, ctx }) {
   const side = h("aside.wb-side", { "aria-live": "polite" });
 
   // -- nodes -------------------------------------------------------------------------------
+  function paintChip(el, p) {
+    let state, badge, title;
+    if (!cov.none) {
+      const covered = (p.checked_by || []).length > 0;
+      state = covered ? "covered" : "uncovered";
+      badge = covered ? "✓" : "⚠";
+      title = covered ? `checked by ${p.checked_by.join(", ")}` : "no rule checks it - a wrong value here would go unnoticed";
+    } else if (cov.elsewhere && !cov.elsewhere.has(p.variable)) {
+      state = "uncovered"; badge = "⚠"; title = "no setup of this model checks it";
+    } else {
+      state = "neutral"; badge = ""; title = cov.elsewhere ? "not checked in this setup; checked in another setup" : "this setup checks no always-true rules";
+    }
+    el.classList.remove("covered", "uncovered", "neutral");
+    el.classList.add(state);
+    const b = el.querySelector(".dz-badge");
+    b.textContent = badge;
+    b.hidden = !badge;
+    b.setAttribute("aria-label", title);
+    el.title = `${p.variable}: ${title}`;
+  }
   function chip(p) {
-    const covered = (p.checked_by || []).length > 0;
-    const el = h("button.dz-chip", {
-      class: covered ? "covered" : "uncovered", type: "button",
-      title: `${p.variable}: ${covered ? `checked by ${p.checked_by.join(", ")}` : "no rule checks it - a wrong value here would go unnoticed"}`,
-      onclick: () => select("var", p.variable),
-    }, h("span.dz-chip-row", h("span.dz-badge", { "aria-label": covered ? "checked by a rule" : "nothing checks it" }, covered ? "✓" : "⚠"), h("span.dz-chip-name", p.variable)), h("span.dz-chip-val"));
+    const el = h("button.dz-chip", { type: "button", onclick: () => select("var", p.variable) },
+      h("span.dz-chip-row", h("span.dz-badge"), h("span.dz-chip-name", p.variable)), h("span.dz-chip-val"));
+    paintChip(el, p);
     chipEls.set(p.variable, el);
     return el;
   }
-  const sec = (label, kids) => (kids.length ? h("div.dz-sec", h("div.dz-sec-label", label), h("div.dz-chips", kids)) : null);
+  // "+N more" lists that expand in place (and stay expanded across redraws)
+  const expandedLists = new Set();
+  function collapsible(key, items, limit, cls = "dz-chips") {
+    const box = h(`div.${cls}`);
+    if (items.length <= limit + 1) { box.append(...items); return box; }
+    const extra = items.slice(limit);
+    const more = h("button.dz-more", { type: "button", "aria-expanded": "false" });
+    const sync = () => {
+      const open = expandedLists.has(key);
+      for (const e of extra) e.hidden = !open;
+      more.textContent = open ? "show less" : `+${extra.length} more`;
+      more.setAttribute("aria-expanded", String(open));
+    };
+    more.addEventListener("click", (ev) => { ev.stopPropagation(); if (expandedLists.has(key)) expandedLists.delete(key); else expandedLists.add(key); sync(); relayout(); });
+    box.append(...items, more);
+    box._open = () => { if (!expandedLists.has(key)) { expandedLists.add(key); sync(); } };
+    sync();
+    return box;
+  }
+  const listOf = new Map(); // step / variable -> collapsible list that contains it
+  const sec = (key, label, kids, limit = CHIP_LIMIT, names = []) => {
+    if (!kids.length) return null;
+    const list = collapsible(key, kids, limit);
+    names.forEach((n) => listOf.set(n, list));
+    return h("div.dz-sec", h("div.dz-sec-label", label), list);
+  };
+  /** Steps of a box: flat when few, else grouped by the channels they use (each group collapsible). */
+  function stepSection(boxKey, steps, label = "can do") {
+    if (!steps.length) return null;
+    if (steps.length <= STEP_LIMIT + 1) return sec(`${boxKey}|steps`, label, steps.map(stepPill), STEP_LIMIT, steps.map((r) => r.action));
+    const groups = groupSteps(steps, channelNames);
+    if (groups.length < 2) return sec(`${boxKey}|steps`, `${label} (${steps.length})`, steps.map(stepPill), STEP_LIMIT, steps.map((r) => r.action));
+    return h("div.dz-sec", h("div.dz-sec-label", `${label} (${steps.length})`),
+      groups.map((g) => {
+        const list = collapsible(`${boxKey}|${g.label}`, g.steps.map(stepPill), 3);
+        g.steps.forEach((r) => listOf.set(r.action, list));
+        return h("div.dz-group", h("div.dz-group-label", `${g.label} (${g.steps.length})`), list);
+      }));
+  }
 
   function stepPill(r) {
     const el = h("button.dz-step", { type: "button", onclick: () => select("step", r.action), title: `Step ${r.action}: click to see its connections` }, r.action);
@@ -136,22 +237,31 @@ export function createWhiteboard({ design, ctx }) {
   }
 
   for (const a of design.actors) {
-    const chips = design.state.filter((p) => p.owner === a.name && !p.is_channel && !channels.has(p.variable)).map(chip);
-    const steps = design.actions.filter((r) => r.actor === a.name).map(stepPill);
+    const owned = design.state.filter((p) => p.owner === a.name && !p.is_channel && !channels.has(p.variable));
+    const steps = design.actions.filter((r) => r.actor === a.name);
     const box = h("div.dz-node.dz-box.dz-actor", { "data-key": a.name },
       h("div.dz-head", h("button.dz-title", { type: "button", onclick: () => select("actor", a.name) }, a.name),
         a.members.length ? h("span.dz-sub", `${a.members.length === 1 ? "1 member" : `${a.members.length} members`}: ${cut(a.members.join(", "), 40)}`) : null),
-      sec("remembers (one copy each)", chips), sec("can do", steps));
+      sec(`${a.name}|state`, `remembers (one copy each${owned.length > CHIP_LIMIT + 1 ? `, ${owned.length}` : ""})`, owned.map(chip), CHIP_LIMIT, owned.map((p) => p.variable)),
+      stepSection(a.name, steps));
     actorEls.set(a.name, box);
     nodeOf.set(a.name, box);
   }
   for (const r of boxSteps) {
+    if (envGrouped.has(r.action)) continue;
     const box = h("div.dz-node.dz-box.dz-stepbox", { "data-key": `step:${r.action}` },
       h("div.dz-head", h("button.dz-title.dz-step-title", { type: "button", onclick: () => select("step", r.action), title: "Click to see its connections" }, r.action)),
       solo ? null : h("div.dz-sub", "step not tied to one participant"),
       h("div.dz-explain", stepLink(r.action, { label: "what does it do?" })));
     addStepEl(r.action, box);
     nodeOf.set(`step:${r.action}`, box);
+  }
+  if (envGrouped.size) {
+    const steps = writeOnly;
+    const box = h("div.dz-node.dz-box.dz-stepbox.dz-envgroup", { "data-key": "envgroup" },
+      h("div.dz-head", h("span.dz-title.plain", solo ? "Steps" : "Steps not tied to one participant")),
+      stepSection("envgroup", steps, solo ? "the system can" : "steps"));
+    nodeOf.set("envgroup", box);
   }
   for (const c of design.channels) {
     const pill = h("button.dz-chan", { type: "button", onclick: () => select("channel", c.variable), title: `Message channel ${c.variable}: click to see who uses it` },
@@ -167,35 +277,122 @@ export function createWhiteboard({ design, ctx }) {
   }
   const sharedChips = [...sharedVars].map((v) => chip(pieces.get(v)));
   // pieces owned by something that is not a participant (defensive) also go to the shared box
+  const sharedWriters = design.actions.filter((r) => !isLossStep(r) && (r.writes || []).some((v) => sharedVars.has(v)));
+  const writersBtn = sharedWriters.length
+    ? h("button.dz-more", { type: "button", title: "Which steps change the shared state",
+      onclick: (ev) => listPopover(ev.currentTarget, `Steps that update ${solo ? "the state" : "the shared state"}`, sharedWriters.map((r) => r.action), (a) => (roles.get(a).writes || []).filter((v) => sharedVars.has(v)).join(", ")) },
+    `updated by ${sharedWriters.length} step${sharedWriters.length === 1 ? "" : "s"}`)
+    : null;
   const sharedBox = sharedChips.length
     ? h("div.dz-node.dz-box.dz-shared", { "data-key": "shared" },
-      h("div.dz-head", h("span.dz-title.plain", solo ? "State of the system" : "Shared state"), h("span.dz-sub", solo ? "" : "not owned by one participant")),
-      h("div.dz-chips", sharedChips))
+      h("div.dz-head", h("span.dz-title.plain", solo ? "State of the system" : "Shared state"), h("span.dz-sub", solo ? "" : "not owned by one participant"), writersBtn),
+      (() => { const l = collapsible("shared|state", sharedChips, SHARED_LIMIT); [...sharedVars].forEach((v) => listOf.set(v, l)); return l; })())
     : null;
   if (sharedBox) nodeOf.set("shared", sharedBox);
   for (const n of nodeOf.values()) canvas.append(n);
   canvas.append(labelLayer);
 
+  /** Popover listing steps (each explains itself), with an optional detail per step. */
+  function listPopover(anchor, title, actions, detail) {
+    openPopover(anchor, title, () => h("ul.dz-steplist", actions.map((a) => h("li", stepLink(a), detail ? h("span.muted.small", ` ${detail(a)}`) : null,
+      h("button.btn.sm.ghost", { type: "button", title: "Show only this step's connections", onclick: () => { document.querySelector(".popover .btn[aria-label=Close]")?.click(); focusStep(a); } }, "focus")))));
+  }
+
   // -- legend ------------------------------------------------------------------------------
   const anyReads = design.actions.some((r) => !isLossStep(r) && (r.reads || []).some((v) => sharedVars.has(v) && !(r.writes || []).includes(v)));
   const readsToggle = anyReads ? h("label.dz-toggle", h("input", { type: "checkbox", checked: showReads, onchange: (ev) => { showReads = ev.target.checked; localStorage.setItem(READS_KEY, showReads ? "1" : "0"); relayout(); } }), " show which steps read the shared state") : null;
+  const resetBtn = h("button.btn.sm.dz-reset", { type: "button", hidden: true, onclick: () => clearSelection() }, "Show everything");
+  const covLegend = h("span.dz-cov-legend");
+  const banner = h("div.dz-banner", { hidden: true, role: "note" });
   const legend = h("div.dz-legend",
-    h("span", h("span.dz-badge.ok", "✓"), " checked by a rule"),
-    h("span", h("span.dz-badge.warn", "⚠"), " nothing checks it"),
+    covLegend,
     design.channels.length ? h("span", h("span.dz-line.send"), " sends") : null,
     design.channels.length ? h("span", h("span.dz-line.recv"), " receives / reads") : null,
     sharedBox ? h("span", h("span.dz-line.update"), " updates state") : null,
     loss.length ? h("span", h("span.dz-x", "✕"), " can be lost") : null,
     readsToggle,
-    h("span.muted", "Click anything to see its connections; click a step name to see what it does."));
+    h("span.muted", "Click anything to focus on its connections; click a step name to see what it does."),
+    resetBtn);
+  function renderCoverage() {
+    clear(covLegend);
+    if (!cov.none) covLegend.append(h("span", h("span.dz-badge.ok", "✓"), " checked by a rule"), " ", h("span", h("span.dz-badge.warn", "⚠"), " nothing checks it"));
+    else if (cov.elsewhere) covLegend.append(h("span", h("span.dz-badge.warn", "⚠"), " no setup of this model checks it"));
+    banner.hidden = !cov.none;
+    clear(banner);
+    if (!cov.none) return;
+    const props = (model && model.properties) || [];
+    banner.append(h("strong", "This setup checks no always-true rules, so no state is checked here."),
+      props.length ? ` (It checks ${props.join(", ")}, a rule about whole runs.)` : "");
+    if (cov.bySetup && cov.bySetup.size) {
+      banner.append(" Checked in other setups of this model: ",
+        [...cov.bySetup.entries()].map(([c, rules], i) => [i ? "; " : "", h("strong", cov.labels[c] || c.replace(/^.*\//, "")), ` (${rules.length} rule${rules.length === 1 ? "" : "s"}: ${rules.slice(0, 3).join(", ")}${rules.length > 3 ? ", …" : ""})`]), ".");
+    } else if (cov.bySetup) banner.append(" No other setup of this model checks one either.");
+    if (cov.unlisted && cov.unlisted.length) banner.append(` The spec defines ${cov.unlisted.length} always-true rule${cov.unlisted.length === 1 ? "" : "s"} that no setup lists (${cov.unlisted.slice(0, 3).join(", ")}${cov.unlisted.length > 3 ? ", …" : ""}).`);
+    if (cov.elsewhere) banner.append(" ⚠ marks state that no setup checks.");
+  }
+  /** (Re)read the current setup's rules from the analysis; the analysis may arrive after the design. */
+  function refreshCoverage() {
+    const m = app && app.ir && app.ir.model ? app.ir.model : null;
+    if (!m || m === model) return;
+    model = m;
+    cov.none = !(m.invariants || []).length;
+    cov.elsewhere = null; cov.bySetup = null;
+    for (const [v, c] of chipEls) paintChip(c, pieces.get(v));
+    renderCoverage();
+    if (cov.none && app.spec) {
+      const mine = m;
+      post("/api/guarantees", app.specParams()).then((G) => {
+        if (model !== mine) return;
+        const r = checkedElsewhere(G, app.cfg);
+        cov.elsewhere = r.vars; cov.bySetup = r.bySetup; cov.unlisted = r.unlisted; cov.labels = G.model_labels || {};
+        for (const [v, c] of chipEls) paintChip(c, pieces.get(v));
+        renderCoverage();
+        relayout();
+      }).catch(() => { /* banner + neutral chips stay */ });
+    }
+  }
+  renderCoverage();
+  refreshCoverage();
+  if (app && app.on) app.on("analysis", () => { refreshCoverage(); relayout(); });
 
   const scroll = h("div.dz-scroll", canvas);
-  const el = h("div.wb.dz", legend, h("div.wb-main", scroll, side));
+  const el = h("div.wb.dz", legend, banner, h("div.wb-main", scroll, side));
 
   // -- connections (one per step × channel/shared box, each labelled) ---------------------
+  /** One arrow per (box, target, kind); groups of AGG_MIN+ steps are one "verb · N steps" arrow,
+   *  except the ones the current focus expands into single-step arrows. */
   function connections() {
+    const single = rawConnections();
+    const groups = new Map();
+    for (const c of single) {
+      const k = `${c.box}|${c.target}|${c.dir}`;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(c);
+    }
     const out = [];
-    const boxKey = (r) => (r.actor && actorNames.has(r.actor) ? r.actor : `step:${r.action}`);
+    for (const list of groups.values()) {
+      let expand = list.length < AGG_MIN;
+      let keep = list;
+      if (!expand && sel) {
+        if ((sel.kind === "actor" && list[0].box === sel.name) || (sel.kind === "channel" && list[0].channel === sel.name)) expand = list.length <= FOCUS_MAX;
+        else if (sel.kind === "step" && list.some((c) => c.action === sel.name)) {
+          out.push(...list.filter((c) => c.action === sel.name).map((c) => ({ ...c, actions: [c.action] })));
+          keep = list.filter((c) => c.action !== sel.name);
+          if (keep.length < AGG_MIN) { out.push(...keep.map((c) => ({ ...c, actions: [c.action] }))); continue; }
+        }
+      }
+      if (expand) { out.push(...keep.map((c) => ({ ...c, actions: [c.action] }))); continue; }
+      const c0 = keep[0];
+      const verb = { send: "sends", recv: "receives / reads", remove: "removes", update: "updates", read: "reads" }[c0.dir];
+      out.push({ ...c0, action: null, actions: keep.map((c) => c.action), agg: true, other: keep.length !== list.length,
+        verb, vars: [...new Set(keep.flatMap((c) => c.vars || []))] });
+    }
+    return out;
+  }
+
+  function rawConnections() {
+    const out = [];
+    const boxKey = boxKeyOf;
     for (const r of design.actions) {
       if (isLossStep(r)) continue;
       const from = boxKey(r);
@@ -214,12 +411,13 @@ export function createWhiteboard({ design, ctx }) {
   }
 
   // -- layout ------------------------------------------------------------------------------
-  const flow = computeFlowLayout(design);
+  const flow = computeFlowLayout(design, boxKeyOf);
   let arrows = []; // {path, label, action, channel, vars, dir}
   let rects = new Map(); // node key -> {x,y,w,h}
 
   function relayout() {
     if (!canvas.isConnected || !scroll.clientWidth) return;
+    if (!model) refreshCoverage();
     const size = new Map();
     for (const [k, n] of nodeOf) size.set(k, { w: n.offsetWidth, h: n.offsetHeight });
     const PAD = 28, MIN_GAP = 170, TRACK_GAP = 70, LANE_GAP = 74;
@@ -287,7 +485,7 @@ export function createWhiteboard({ design, ctx }) {
     let sharedPos = null;
     if (sharedBox) {
       // as wide as the flow above it, so most "updates" arrows can drop straight down into it
-      sharedBox.style.minWidth = `${Math.max(220, flowW - 2 * PAD)}px`;
+      sharedBox.style.width = `${Math.max(260, flowW - 2 * PAD)}px`;
       size.set("shared", { w: sharedBox.offsetWidth, h: sharedBox.offsetHeight });
       const s = size.get("shared");
       const sy = y + (y === actorY + rowH ? LANE_GAP + 20 : 30);
@@ -345,7 +543,7 @@ export function createWhiteboard({ design, ctx }) {
     for (const [k, list] of groups) {
       const b = R(list[0].box);
       const horiz = list[0].side === "top" || list[0].side === "bottom";
-      list.sort((p, q) => (horiz ? p.tx - q.tx : p.ty - q.ty) || p.action.localeCompare(q.action));
+      list.sort((p, q) => (horiz ? p.tx - q.tx : p.ty - q.ty) || String(p.action || p.actions.join()).localeCompare(String(q.action || q.actions.join())));
       list.forEach((c, i) => {
         const f = (i + 1) / (list.length + 1);
         if (horiz) { c.ax = b.x + 16 + f * (b.w - 32); c.ay = c.side === "top" ? b.y : b.y + b.h; c.adx = 0; c.ady = c.side === "top" ? -1 : 1; }
@@ -445,11 +643,19 @@ export function createWhiteboard({ design, ctx }) {
       const isMsg = !!c.channel;
       const path = svgEl("path", { d: best.d, class: `dz-arrow ${c.dir}`, "marker-end": `url(#dz-head-${isMsg ? "msg" : "state"})` });
       arrowSvg.append(path);
-      const label = stepLink(c.action, { label: `${c.action}: ${c.verb}`, className: `dz-label ${c.dir}` });
-      label.title = `${c.action} ${c.verb}${c.channel ? ` (${c.channel})` : c.vars ? ` (${c.vars.join(", ")})` : ""}; click to see what ${c.action} does`;
+      const target = c.channel || (solo ? "the state" : "the shared state");
+      let label;
+      if (c.agg) {
+        const n = c.actions.length;
+        label = h("button.dz-label.dz-agg", { type: "button", class: c.dir,
+          title: `${n} steps ${c.verb} ${target}: ${c.actions.join(", ")} - click for the list` }, `${c.verb} · ${n}${c.other ? " other" : ""} steps`);
+        label.addEventListener("click", (ev) => { ev.stopPropagation(); listPopover(label, `${n} steps ${c.verb} ${target}`, c.actions, c.vars && c.vars.length ? (a) => (roles.get(a)[c.dir === "read" ? "reads" : "writes"] || []).filter((v) => c.vars.includes(v)).join(", ") : null); });
+      } else {
+        label = stepLink(c.action, { label: `${c.action}: ${c.verb}`, className: `dz-label ${c.dir}` });
+        label.title = `${c.action} ${c.verb}${c.channel ? ` (${c.channel})` : c.vars ? ` (${c.vars.join(", ")})` : ""}; click to see what ${c.action} does`;
+      }
       labelLayer.append(label);
-      addStepEl(c.action, label);
-      arrows.push({ path, label, action: c.action, channel: c.channel || null, vars: c.vars || null, dir: c.dir });
+      arrows.push({ path, label, box: c.box, action: c.action, actions: c.actions, agg: !!c.agg, channel: c.channel || null, vars: c.vars || null, dir: c.dir });
     }
     // labels: on the arrow, at the first spot that hits no other label or box (halo background)
     const len = new Map(arrows.map((a) => [a, a.path.getTotalLength()]));
@@ -531,17 +737,27 @@ export function createWhiteboard({ design, ctx }) {
     for (const [a, list] of stepEls) for (const s of list) { if (s.classList.contains("dz-label")) continue; s.classList.toggle("on", !!rel && rel.steps.has(a)); s.classList.toggle("dim", !!rel && !rel.steps.has(a) && !s.classList.contains("dz-actor")); }
     for (const [c, e] of chanEls) { e.classList.toggle("on", !!rel && rel.chans.has(c)); e.classList.toggle("dim", !!rel && !rel.chans.has(c)); }
     for (const [n, b] of actorEls) b.classList.toggle("on", !!rel && rel.actors.has(n));
+    // focus: every box that is not involved fades out
+    const boxes = new Set(rel ? [...rel.actors, ...[...rel.steps].map((s) => roles.get(s)).filter(Boolean).map(boxKeyOf)] : []);
+    for (const [k, n] of nodeOf) if (n.classList.contains("dz-box") && k !== "shared") n.classList.toggle("dim", !!rel && !boxes.has(k));
     for (const a of arrows) {
-      const on = !!rel && rel.steps.has(a.action) && (a.channel ? rel.chans.has(a.channel) : (a.vars || []).some((v) => rel.vars.has(v) || rel.weakVars.has(v)) || sel.kind === "step");
+      const on = !!rel && ((sel.kind === "actor" && a.box === sel.name) || (a.actions.some((s) => rel.steps.has(s)) &&
+        (a.channel ? rel.chans.has(a.channel) : sel.kind === "step" || (a.vars || []).some((v) => rel.vars.has(v) || rel.weakVars.has(v)))));
       for (const x of [a.path, a.label]) { x.classList.toggle("on", on); x.classList.toggle("dim", !!rel && !on); }
     }
+    resetBtn.hidden = !sel;
     renderSide();
   }
 
   function select(kind, name) {
     sel = sel && sel.kind === kind && sel.name === name ? null : { kind, name };
-    applySelection();
+    // a focused step / variable hidden behind "+N more" is shown
+    const hiddenEl = sel && (kind === "var" ? [chipEls.get(name)] : kind === "step" ? stepEls.get(name) || [] : []).some((e) => e && e.hidden);
+    if (hiddenEl && listOf.has(name) && listOf.get(name)._open) listOf.get(name)._open();
+    relayout();
+    if (!canvas.isConnected) applySelection();
   }
+  function focusStep(a) { if (!(sel && sel.kind === "step" && sel.name === a)) select("step", a); }
 
   const chipsOf = (kind, list) => (list.length ? list.map((n) => (kind === "action" ? stepLink(n) : refChip(kind, n, ctx))) : null);
   const line = (label, content, empty) => h("div.wb-side-line", h("div.wb-side-label", label), h("div.dz-side-items", content && (!Array.isArray(content) || content.length) ? content : h("span.muted", empty || "—")));
@@ -628,7 +844,7 @@ export function createWhiteboard({ design, ctx }) {
   }
 
   async function animateDot(action, channel, dir) {
-    const arrow = arrows.find((a) => a.action === action && a.channel === channel && (dir === "send" ? a.dir === "send" : a.dir !== "send"));
+    const arrow = arrows.find((a) => a.actions.includes(action) && a.channel === channel && (dir === "send" ? a.dir === "send" : a.dir !== "send"));
     if (!arrow || reducedMotion()) return;
     const path = arrow.path;
     const L = path.getTotalLength();
@@ -683,6 +899,7 @@ export function createWhiteboard({ design, ctx }) {
 
   function clearSelection() {
     sel = null;
+    relayout();
     applySelection();
   }
 
@@ -773,11 +990,11 @@ export function createPlayer(wb, run, { onClose } = {}) {
  */
 export const ENV = "__env__";
 
-export function computeFlowLayout(design) {
+export function computeFlowLayout(design, boxKey = null) {
   const actorSet = new Set(design.actors.map((a) => a.name));
-  const keyOf = (r) => (r.actor && actorSet.has(r.actor) ? r.actor : `step:${r.action}`);
+  const keyOf = boxKey || ((r) => (r.actor && actorSet.has(r.actor) ? r.actor : `step:${r.action}`));
   const roles = design.actions.filter((r) => !isLossStep(r)).map((r) => ({ ...r, actor: keyOf(r) }));
-  const participants = [...design.actors.map((a) => a.name), ...roles.filter((r) => r.actor.startsWith("step:")).map((r) => r.actor)];
+  const participants = [...new Set([...design.actors.map((a) => a.name), ...roles.map((r) => r.actor).filter((k) => !actorSet.has(k))])];
   const sendersOf = new Map(), receiversOf = new Map();
   for (const c of design.channels) { sendersOf.set(c.variable, []); receiversOf.set(c.variable, []); }
   const add = (m, ch, p) => { if (m.has(ch) && !m.get(ch).includes(p)) m.get(ch).push(p); };

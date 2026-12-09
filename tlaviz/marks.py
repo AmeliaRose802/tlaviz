@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -50,6 +51,23 @@ def dependency_sources(spec: SpecIR, name: str) -> dict[str, str] | None:
     return dict(sorted(out.items()))
 
 
+def theorem_sources(spec: SpecIR, name: str) -> dict[str, str] | None:
+    """A THEOREM/LEMMA (statement + proof) and every user definition it mentions, transitively.
+
+    Mentions are found by identifier tokens in the theorem's verbatim text, so this may include a
+    few extra definitions - which only makes a review mark go stale more eagerly, never less."""
+    defs = _defs(spec)
+    for mod in spec.modules.values():
+        for th in mod.theorems:
+            if th.name == name:
+                out = {f"{th.kind} {name}": th.source}
+                for tok in sorted(set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", th.source))):
+                    if tok in defs and tok != name:
+                        out.update(dependency_sources(spec, tok) or {})
+                return dict(sorted(out.items()))
+    return None
+
+
 def fingerprint(sources: dict[str, str]) -> str:
     h = hashlib.sha256()
     for n, src in sorted(sources.items()):
@@ -60,10 +78,28 @@ def fingerprint(sources: dict[str, str]) -> str:
     return h.hexdigest()
 
 
-def item_sources(spec: SpecIR, kind: str, name: str) -> dict[str, str] | None:
-    """What a mark of ``kind``/``name`` covers.  Rules, steps and proofs are definitions."""
-    if kind in ("rule", "step", "proof"):
+def setup_name(spec_path: str, name: str) -> str:
+    """Setups are named by their .cfg path relative to the spec's folder (never an absolute path)."""
+    base = Path(spec_path).resolve().parent
+    p = Path(name)
+    if p.is_absolute():
+        try:
+            return p.resolve().relative_to(base).as_posix()
+        except ValueError:
+            raise ValueError(f"setup {name} is not inside the spec's folder") from None
+    return p.as_posix()
+
+
+def item_sources(spec: SpecIR, kind: str, name: str, *, base_dir: str | Path | None = None) -> dict[str, str] | None:
+    """What a mark of ``kind``/``name`` covers.  Rules, steps and proofs are definitions; setups are
+    .cfg files named relative to ``base_dir`` (the spec's folder)."""
+    if kind in ("rule", "step"):
         return dependency_sources(spec, name)
+    if kind == "proof":
+        found = dependency_sources(spec, name)
+        if found is not None:
+            return found
+        return theorem_sources(spec, name)
     if kind == "variable":
         for mod in spec.modules.values():
             for v in mod.variables:
@@ -71,8 +107,9 @@ def item_sources(spec: SpecIR, kind: str, name: str) -> dict[str, str] | None:
                     return {name: f"VARIABLE {name}" + (f" \\* {v.doc}" if v.doc else "")}
         return None
     if kind == "setup":
+        path = Path(base_dir) / name if base_dir is not None else Path(name)
         try:
-            return {name: Path(name).read_text(encoding="utf-8", errors="replace")}
+            return {name: path.read_text(encoding="utf-8", errors="replace")}
         except OSError:
             return None
     raise ValueError(f"unknown mark kind: {kind}")
@@ -113,13 +150,15 @@ def set_mark(spec_path: str, spec: SpecIR, kind: str, name: str, *, reviewed: bo
     """Mark (or unmark) an item as reviewed, recording the fingerprint of what it currently is."""
     if kind not in KINDS:
         raise ValueError(f"unknown mark kind: {kind}")
+    if kind == "setup":
+        name = setup_name(spec_path, name)
     data = load_marks(spec_path)
     key = f"{kind}:{name}"
     if not reviewed:
         data["marks"].pop(key, None)
         _save(spec_path, data)
         return {"key": key, "reviewed": False}
-    sources = item_sources(spec, kind, name)
+    sources = item_sources(spec, kind, name, base_dir=Path(spec_path).resolve().parent)
     if sources is None:
         raise KeyError(f"{kind} {name!r} not found in the spec")
     entry = {
@@ -141,7 +180,7 @@ def mark_status(spec_path: str, spec: SpecIR) -> dict[str, dict]:
     for key, entry in sorted(load_marks(spec_path)["marks"].items()):
         kind, name = entry.get("kind"), entry.get("name")
         try:
-            now = item_sources(spec, kind, name)
+            now = item_sources(spec, kind, name, base_dir=Path(spec_path).resolve().parent)
         except ValueError:
             continue
         old = entry.get("sources") or {}

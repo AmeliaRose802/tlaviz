@@ -11,13 +11,13 @@
 |  |  |
 |---|---|
 | Module | `MoveImpl` |
-| Other user modules | `AtomicMove` |
+| Used through INSTANCE | `AtomicMove` *(separate specs: their variables and rules are not part of this model)* |
 | Standard modules | `Naturals` |
 | Constants | 2: [`Values`](#const-Values), [`NoValue`](#const-NoValue) |
-| State variables | 5: [`src`](#var-src), [`dst`](#var-dst), [`phase`](#var-phase), [`at`](#var-at), [`value`](#var-value) |
+| State variables | 3: [`src`](#var-src), [`dst`](#var-dst), [`phase`](#var-phase) |
 | Actions | 2: [`Write`](#def-Write), [`Send`](#def-Send) |
 | Temporal properties | 1: [`Refines`](#def-Refines) |
-| Definitions | 16 |
+| Definitions | 10 |
 | Control-state machines | [`phase`](#sm-phase) |
 | SANY | ✅ parsed and semantically checked |
 | Model | [configured](#sec-model) (`MoveImpl.cfg`) |
@@ -43,18 +43,19 @@ Model values: `none`, `v1`, `v2`
 
 ## <a id="sec-modules"></a>Module structure
 
-Solid arrows are `EXTENDS`, dashed arrows `INSTANCE`; grey dashed boxes are standard modules.
+Solid arrows are `EXTENDS`, dashed arrows `INSTANCE`; grey dashed boxes are standard modules. A thick purple **behaves like** arrow is a refinement claim: every behavior of the module at its tail, seen through the mapping, must be one the simpler spec at its head allows. It only goes one way - the simpler spec may allow more - and it holds only where the named claim is checked or proved.
 
 ```mermaid
 flowchart BT
     mod_MoveImpl["MoveImpl"]:::root
     mod_AtomicMove["AtomicMove"]:::user
     mod_Naturals["Naturals"]:::std
-    mod_MoveImpl -.->|"INSTANCE"| mod_AtomicMove
+    mod_MoveImpl ==>|"behaves like (claim Refines, VacuousClaim#59; proof Refinement)"| mod_AtomicMove
     mod_MoveImpl -->|"EXTENDS"| mod_Naturals
     classDef root fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#1e3a8a
     classDef user fill:#ecfdf5,stroke:#047857,color:#064e3b
     classDef std fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:4 3,color:#4b5563
+    linkStyle 0 stroke:#7c3aed,stroke-width:3px
 ```
 
 | In module | Name | Instance of | Substitutions |  |
@@ -69,10 +70,6 @@ flowchart BT
 | <a id="var-src"></a>`src` |  | [`Write`](#def-Write) | [`Send`](#def-Send) |
 | <a id="var-dst"></a>`dst` |  | [`Send`](#def-Send) | — |
 | <a id="var-phase"></a>`phase` |  | [`Send`](#def-Send) | [`Write`](#def-Write), [`Send`](#def-Send) |
-| <a id="var-at"></a>`at` |  | ⚠️ no action | — |
-| <a id="var-value"></a>`value` |  | ⚠️ no action | — |
-
-⚠️ *no action* = no action of the next-state relation primes this variable directly (it may still be constrained by the context the action is used in).
 
 ## <a id="sec-constants"></a>Constants
 
@@ -98,37 +95,6 @@ A behavior starts in a state satisfying the initial predicate and then takes ste
 
 ```tla
 Spec == Init /\ [][Next]_vars
-```
-
-### <a id="def-AtomicMove-Spec"></a>▶️ `Spec` <sub>in `AtomicMove`</sub>
-
-`behavior spec` · `temporal` · 📍 `AtomicMove.tla:11`
-
-|  | Variables |
-|---|---|
-| ✏️ **May modify** | [`at`](#var-at), [`value`](#var-value) |
-| 👁 **Reads** | [`at`](#var-at), [`value`](#var-value) |
-
-**Uses:** [`Init`](#def-AtomicMove-Init), [`Next`](#def-AtomicMove-Next)  
-**Used by:** [`FairSpec`](#def-FairSpec)
-
-```tla
-Spec == Init /\ [][Next]_<<at, value>>
-```
-
-### <a id="def-FairSpec"></a>▶️ `FairSpec` <sub>in `AtomicMove`</sub>
-
-`behavior spec` · `temporal` · 📍 `AtomicMove.tla:12`
-
-|  | Variables |
-|---|---|
-| ✏️ **May modify** | [`at`](#var-at), [`value`](#var-value) |
-| 👁 **Reads** | [`at`](#var-at), [`value`](#var-value) |
-
-**Uses:** [`Move`](#def-Move), [`Spec`](#def-AtomicMove-Spec)
-
-```tla
-FairSpec == Spec /\ WF_<<at, value>>(Move)
 ```
 
 ### <a id="def-Init"></a>▶️ `Init`
@@ -196,10 +162,10 @@ flowchart TD
 
 ✏️ may modify (primed) · 👁 reads only · `=` explicitly `UNCHANGED` · blank = not mentioned by the action itself (it may be fixed by the context the action is used in, e.g. `A /\ UNCHANGED v` in Next) · ⚠️ = analysis uncertain.
 
-| Action | `src` | `dst` | `phase` | `at` | `value` |
-|:---|:---:|:---:|:---:|:---:|:---:|
-| [`Write`](#def-Write) | ✏️ | = | = |  |  |
-| [`Send`](#def-Send) | = | ✏️ | ✏️ |  |  |
+| Action | `src` | `dst` | `phase` |
+|:---|:---:|:---:|:---:|
+| [`Write`](#def-Write) | ✏️ | = | = |
+| [`Send`](#def-Send) | = | ✏️ | ✏️ |
 
 **Who writes what** — solid arrows: the action may modify the variable; thin grey lines: the action only reads it. Variables an action leaves unchanged or does not mention are not connected to it.
 
@@ -210,8 +176,6 @@ flowchart LR
     var_src[("src")]:::variable
     var_dst[("dst")]:::variable
     var_phase[("phase")]:::variable
-    var_at[("at")]:::variable
-    var_value[("value")]:::variable
     act_Write --> var_src
     act_Send --> var_dst
     act_Send --> var_phase
@@ -261,7 +225,6 @@ The steps of the next-state relation. *May modify* lists variables that are prim
 | ✏️ **May modify** | [`src`](#var-src) |
 | 👁 **Reads** | [`phase`](#var-phase) |
 | = **Unchanged** | [`dst`](#var-dst), [`phase`](#var-phase) |
-| · **Not mentioned** | [`at`](#var-at), [`value`](#var-value) |
 
 **Used by:** [`Next`](#def-Next)
 
@@ -278,7 +241,6 @@ Write(v) == phase = "serving" /\ src' = v /\ UNCHANGED <<dst, phase>>
 | ✏️ **May modify** | [`dst`](#var-dst), [`phase`](#var-phase) |
 | 👁 **Reads** | [`phase`](#var-phase), [`src`](#var-src) |
 | = **Unchanged** | [`src`](#var-src) |
-| · **Not mentioned** | [`at`](#var-at), [`value`](#var-value) |
 
 **Used by:** [`Next`](#def-Next)
 
@@ -355,70 +317,6 @@ AbsAt == IF phase = "serving" THEN "src" ELSE "dst"
 AbsValue == IF phase = "serving" THEN src ELSE dst
 ```
 
-#### <a id="def-AtomicMove-Init"></a>`Init` <sub>in `AtomicMove`</sub>
-
-`helper` · `state-level` · 📍 `AtomicMove.tla:7`
-
-|  | Variables |
-|---|---|
-| 👁 **Reads** | [`at`](#var-at), [`value`](#var-value) |
-
-**Used by:** [`Spec`](#def-AtomicMove-Spec)
-
-```tla
-Init == at = "src" /\ value = NoValue
-```
-
-### Action-level operators
-
-#### <a id="def-AtomicMove-Write"></a>`Write(v)` <sub>in `AtomicMove`</sub>
-
-`helper` · `action-level` · 📍 `AtomicMove.tla:8`
-
-|  | Variables |
-|---|---|
-| ✏️ **May modify** | [`value`](#var-value) |
-| 👁 **Reads** | [`at`](#var-at) |
-| = **Unchanged** | [`at`](#var-at) |
-
-**Used by:** [`Next`](#def-AtomicMove-Next)
-
-```tla
-Write(v) == at = "src" /\ value' = v /\ UNCHANGED at
-```
-
-#### <a id="def-Move"></a>`Move` <sub>in `AtomicMove`</sub>
-
-`helper` · `action-level` · 📍 `AtomicMove.tla:9`
-
-|  | Variables |
-|---|---|
-| ✏️ **May modify** | [`at`](#var-at) |
-| 👁 **Reads** | [`at`](#var-at) |
-| = **Unchanged** | [`value`](#var-value) |
-
-**Used by:** [`FairSpec`](#def-FairSpec), [`Next`](#def-AtomicMove-Next)
-
-```tla
-Move == at = "src" /\ at' = "dst" /\ UNCHANGED value
-```
-
-#### <a id="def-AtomicMove-Next"></a>`Next` <sub>in `AtomicMove`</sub>
-
-`helper` · `action-level` · 📍 `AtomicMove.tla:10`
-
-|  | Variables |
-|---|---|
-| ✏️ **May modify** | [`at`](#var-at), [`value`](#var-value) |
-| 👁 **Reads** | [`at`](#var-at) |
-
-**Uses:** [`Move`](#def-Move), [`Write`](#def-AtomicMove-Write)  
-**Used by:** [`Spec`](#def-AtomicMove-Spec)
-
-```tla
-Next == (\E v \in Values : Write(v)) \/ Move
-```
-
 ### Temporal formulas
 
 #### <a id="def-VacuousClaim"></a>`VacuousClaim`
@@ -438,28 +336,16 @@ An arrow `A → B` means the definition of `A` refers to `B`. Colors by role: Sp
 ```mermaid
 flowchart LR
     def_MoveImpl_vars["vars"]:::varsTuple
-    def_MoveImpl_Init["MoveImpl.Init"]:::init
-    def_MoveImpl_Write["MoveImpl.Write"]:::action
+    def_MoveImpl_Init["Init"]:::init
+    def_MoveImpl_Write["Write"]:::action
     def_MoveImpl_Send["Send"]:::action
-    def_MoveImpl_Next["MoveImpl.Next"]:::next
-    def_MoveImpl_Spec["MoveImpl.Spec"]:::spec
-    def_AtomicMove_Init["AtomicMove.Init"]:::helper
-    def_AtomicMove_Write["AtomicMove.Write"]:::helper
-    def_AtomicMove_Move["Move"]:::helper
-    def_AtomicMove_Next["AtomicMove.Next"]:::helper
-    def_AtomicMove_Spec["AtomicMove.Spec"]:::spec
-    def_AtomicMove_FairSpec["FairSpec"]:::spec
+    def_MoveImpl_Next["Next"]:::next
+    def_MoveImpl_Spec["Spec"]:::spec
     def_MoveImpl_Next --> def_MoveImpl_Send
     def_MoveImpl_Next --> def_MoveImpl_Write
     def_MoveImpl_Spec --> def_MoveImpl_Init
     def_MoveImpl_Spec --> def_MoveImpl_Next
     def_MoveImpl_Spec --> def_MoveImpl_vars
-    def_AtomicMove_Next --> def_AtomicMove_Move
-    def_AtomicMove_Next --> def_AtomicMove_Write
-    def_AtomicMove_Spec --> def_AtomicMove_Init
-    def_AtomicMove_Spec --> def_AtomicMove_Next
-    def_AtomicMove_FairSpec --> def_AtomicMove_Move
-    def_AtomicMove_FairSpec --> def_AtomicMove_Spec
     classDef spec fill:#ede9fe,stroke:#6d28d9,stroke-width:2px,color:#4c1d95
     classDef init fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
     classDef next fill:#fce7f3,stroke:#be185d,stroke-width:2px,color:#831843

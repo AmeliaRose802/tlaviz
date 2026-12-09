@@ -18,7 +18,7 @@ Every rule the model states, grouped by how strongly it is established: 🟢 Pro
 
 <sub>Broken in DieHard</sub>
 
-- ❌ `DieHard.cfg`: violated: a behavior of 7 states breaks it
+- ❌ `DieHard.cfg`: broken after 6 steps from the start
 
 ### 🟡 Partially checked — nothing guaranteed (1)
 
@@ -159,6 +159,7 @@ The model's state consists of 2 variables. Every step of the system changes some
 
 #### <a id="var-big"></a>`big`
 
+- **Meaning:** A classic puzzle
 - **Type:** `number (0..5)`
 - **Kind of value:** a number from `0` to `5`
 - **Starts as:** `0`
@@ -167,6 +168,7 @@ The model's state consists of 2 variables. Every step of the system changes some
 
 #### <a id="var-small"></a>`small`
 
+- **Meaning:** A classic puzzle
 - **Type:** `number (0..3)`
 - **Kind of value:** a number from `0` to `3`
 - **Starts as:** `0`

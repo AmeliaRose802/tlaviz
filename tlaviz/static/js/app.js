@@ -1,4 +1,5 @@
 // tlaviz web UI entry point: global state, sidebar, tabs, routing, status bar.
+import { createNotes } from "./notes.js";
 import { get, post, put, qs } from "./api.js";
 import { h, $, $$, clear, toast, isTyping, Emitter, basename, dirname, stem, joinPath, fmtTime, setStatus } from "./util.js";
 import { createOverview } from "./overview.js";
@@ -14,6 +15,7 @@ const TABS = ["review", "explorer", "overview", "editor", "check", "graph"];
 class App extends Emitter {
   constructor() {
     super();
+    this.reviewView = "model";
     this.files = [];
     this.spec = null; // relative path of the selected .tla
     this.cfg = null; // relative path of the selected .cfg, or "" for none
@@ -41,14 +43,28 @@ class App extends Emitter {
     }
   }
 
+  /** Setups (.cfg files) of a spec. Uses the server's assignment (each .cfg belongs to exactly one model)
+   *  once /api/models has loaded; before that, falls back to the .cfg files in the same folder. */
   cfgsFor(specPath) {
+    const assigned = this.models && this.models.models;
+    if (assigned) return assigned.filter((m) => m.spec === specPath).map((m) => m.cfg).sort();
     const dir = dirname(specPath);
     return this.files.filter((f) => f.kind === "cfg" && dirname(f.path) === dir).map((f) => f.path).sort();
   }
 
+  /** Whether `cfg` is a setup of a different model than `specPath` (known only once /api/models has loaded). */
+  cfgBelongsElsewhere(specPath, cfg) {
+    const assigned = this.models && this.models.models;
+    if (!assigned || !cfg) return false;
+    const owner = assigned.find((m) => m.cfg === cfg);
+    return !!owner && owner.spec !== specPath;
+  }
+
   defaultCfg(specPath) {
     const want = joinPath(dirname(specPath), stem(specPath) + ".cfg");
-    return this.files.some((f) => f.path === want) ? want : "";
+    if (this.files.some((f) => f.path === want)) return want;
+    const own = this.models && this.models.models ? this.cfgsFor(specPath) : [];
+    return own[0] || "";
   }
 
   /** Map a SANY module name (or path) to a workspace-relative file path. */
@@ -72,11 +88,18 @@ class App extends Emitter {
 
   // -- spec selection & analysis --------------------------------------------------
 
-  selectSpec(path, cfg, { analyze = true } = {}) {
+  selectSpec(path, cfg, { analyze = true, view } = {}) {
     if (!path) return;
+    if (cfg === "@model") { cfg = undefined; view = "model"; }
+    // Review page: the model review (everything) or one setup's page (its parameters and result).
+    const newView = view || (cfg === undefined || cfg === null ? (path === this.spec ? this.reviewView : "model") : "setup");
+    const viewChanged = newView !== this.reviewView;
+    this.reviewView = newView;
     let newCfg = cfg === undefined || cfg === null ? (path === this.spec ? this.cfg : this.defaultCfg(path)) : cfg;
     // The API cannot express "no .cfg" when <Name>.cfg exists (omitted cfg means the default).
     if (!newCfg) newCfg = this.defaultCfg(path);
+    // A setup of another model (e.g. from an old link) would check names this spec does not define.
+    if (this.cfgBelongsElsewhere(path, newCfg)) newCfg = this.defaultCfg(path);
     const changed = path !== this.spec || newCfg !== this.cfg;
     this.spec = path;
     this.cfg = newCfg;
@@ -86,7 +109,26 @@ class App extends Emitter {
     if (changed) {
       this.emit("spec");
       if (analyze) this.analyze();
+    } else if (viewChanged) {
+      this.updateHash();
+      this.updateExportLink();
+      this.renderTree();
+      this.emit("view");
     }
+  }
+
+  /** The model review page (all setups together). */
+  openModel(spec, section) {
+    if (section) this.pendingSection = section;
+    this.selectSpec(spec, spec === this.spec ? this.cfg : undefined, { view: "model" });
+    this.setTab("review");
+  }
+
+  /** One setup's page (its parameters and its result). */
+  openSetup(spec, cfg, section) {
+    if (section) this.pendingSection = section;
+    this.selectSpec(spec, cfg, { view: "setup" });
+    this.setTab("review");
   }
 
   setCfg(cfg) {
@@ -103,20 +145,26 @@ class App extends Emitter {
     return { path: this.spec, cfg: this.cfg || undefined };
   }
 
-  async analyze() {
+  /** fresh: wait for the analysis of the current files (after a save: show its diagnostics). */
+  async analyze({ quiet = false, fresh = false } = {}) {
     if (!this.spec) return;
     const seq = ++this.analyzeSeq;
     const params = this.specParams();
-    this.analysis = { loading: true, path: params.path, cfg: params.cfg };
-    this.emit("analysis");
+    if (!quiet) {
+      this.analysis = { loading: true, path: params.path, cfg: params.cfg };
+      this.emit("analysis");
+    }
     $("#status-analysis").textContent = "Analyzing…";
     try {
-      const data = await post("/api/analyze", params);
+      const data = await post("/api/analyze", fresh ? { ...params, fresh: true } : params);
       if (seq !== this.analyzeSeq) return;
+      // stale = the previous analysis; the server is already computing the new one
+      if (data.stale) setTimeout(() => { if (seq === this.analyzeSeq) this.analyze({ quiet: true }); }, 2000);
+      if (data.token) this.changeToken = data.token;
       this.analysis = data;
       const diags = (data.diagnostics || []).filter((d) => d.severity === "error").length;
       $("#status-analysis").textContent =
-        `Analyzed ${fmtTime(data.analyzed_at)}${data.cached ? " (cached)" : ` in ${data.elapsed_ms} ms`}` + (diags ? ` · ${diags} error(s)` : "");
+        `Analyzed ${fmtTime(data.analyzed_at)}${data.stale ? " (updating after an edit…)" : data.cached ? " (cached)" : ` in ${data.elapsed_ms} ms`}` + (diags ? ` · ${diags} error(s)` : "");
     } catch (e) {
       if (seq !== this.analyzeSeq) return;
       this.analysis = { error: e.message, status: e.status, path: params.path, cfg: params.cfg };
@@ -157,6 +205,7 @@ class App extends Emitter {
     }
     if (focus) $(`#tabbtn-${tab}`).focus();
     this.updateHash();
+    this.updateExportLink();
     const view = this.views[tab];
     if (view && view.onShow) view.onShow();
   }
@@ -172,8 +221,20 @@ class App extends Emitter {
     this.setTab("explorer");
   }
 
+  /** "⬇ Markdown": the reviewer's guide (model + setups), or the technical reference on the Docs tab. */
+  updateExportLink() {
+    const exp = $("#export-btn");
+    if (!exp || !this.spec) return;
+    const reference = this.tab === "overview";
+    const cfg = reference ? this.cfg || undefined : this.reviewView === "model" ? "@model" : this.cfg || undefined;
+    exp.href = `/api/export?${qs({ path: this.spec, cfg, kind: reference ? "reference" : undefined })}`;
+    exp.setAttribute("download", stem(this.spec) + (reference ? ".md" : ".review.md"));
+    exp.title = reference ? "Download the technical reference (Markdown)" : "Download the reviewer's guide: the model review and a short section per setup (Markdown)";
+    exp.removeAttribute("aria-disabled");
+  }
+
   updateHash() {
-    const params = qs({ spec: this.spec, cfg: this.cfg === "" ? "-" : this.cfg });
+    const params = qs({ spec: this.spec, cfg: this.tab === "review" && this.reviewView === "model" ? "@model" : this.cfg === "" ? "-" : this.cfg });
     const hash = `#/${this.tab}${params ? "?" + params : ""}`;
     if (location.hash !== hash) history.replaceState(null, "", hash);
   }
@@ -205,20 +266,11 @@ class App extends Emitter {
     $("#reanalyze-btn").disabled = false;
     const cfgs = this.cfgsFor(this.spec);
     if (!this.defaultCfg(this.spec)) sel.append(h("option", { value: "" }, "(no .cfg)"));
-    const mine = cfgs.filter((c) => stem(c).startsWith(stem(this.spec)));
-    const others = cfgs.filter((c) => !mine.includes(c));
     const opt = (c) => h("option", { value: c, selected: c === this.cfg }, basename(c));
-    if (mine.length && others.length) {
-      sel.append(h("optgroup", { label: `For ${stem(this.spec)}` }, mine.map(opt)), h("optgroup", { label: "Other models in this folder" }, others.map(opt)));
-    } else {
-      sel.append(...cfgs.map(opt));
-    }
+    sel.append(...cfgs.map(opt));
     if (this.cfg && !cfgs.includes(this.cfg)) sel.append(h("option", { value: this.cfg }, basename(this.cfg)));
     sel.value = this.cfg || "";
-    const exp = $("#export-btn");
-    exp.href = `/api/export?${qs({ path: this.spec, cfg: this.cfg || undefined })}`;
-    exp.setAttribute("download", stem(this.spec) + ".md");
-    exp.removeAttribute("aria-disabled");
+    this.updateExportLink();
     $("#status-file").textContent = `${this.spec}${this.cfg ? " · " + basename(this.cfg) : ""}`;
   }
 
@@ -258,11 +310,13 @@ class App extends Emitter {
       const headCount = [`${list.length} setup${list.length === 1 ? "" : "s"}`, nProofs ? `${nProofs} proof${nProofs === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ");
       const box = h("div.model-group",
         h("button.model-spec", {
-          title: `Model ${spec} — click to compare its setups`,
-          onclick: () => { this.pendingSection = "setups"; const cfg = this.spec === spec ? this.cfg : (list[0] && list[0].cfg) || undefined; this.selectSpec(spec, cfg); this.setTab("review"); if (this.views.review.scrollTo) this.views.review.scrollTo("setups"); },
+          title: `Model ${spec} — the full review of the model (all setups together)`,
+          class: this.spec === spec && this.reviewView === "model" ? "active" : "",
+          "aria-current": this.spec === spec && this.reviewView === "model" ? "true" : undefined,
+          onclick: () => this.openModel(spec),
         }, h("span.model-spec-name", stem(spec)), h("span.model-spec-count", headCount), dirname(spec) ? h("span.faint.small", ` ${dirname(spec)}/`) : null));
       for (const m of list) {
-        const active = this.spec === m.spec && this.cfg === m.cfg;
+        const active = this.spec === m.spec && this.cfg === m.cfg && this.reviewView === "setup";
         const st = m.setup || {};
         const badges = [];
         if (st.rules && st.rules[1]) badges.push(h("span.setup-badge", { title: "rules that must always hold, checked by this setup / stated by the model" }, `${st.rules[0]}/${st.rules[1]} rules`));
@@ -273,26 +327,33 @@ class App extends Emitter {
         box.append(
           h(
             "button.model-item",
-            { class: active ? "active" : "", "aria-current": active ? "true" : undefined, title: `Setup ${m.label} (${m.cfg})${st.note ? "\nAuthor's note: " + st.note : ""}`, onclick: () => this.selectSpec(m.spec, m.cfg) },
+            { class: active ? "active" : "", "aria-current": active ? "true" : undefined, title: `Setup ${m.label} (${m.cfg})${st.note ? "\nAuthor's note: " + st.note : ""}`, onclick: () => this.openSetup(m.spec, m.cfg) },
             h("span.model-label", h("span.setup-word", "Setup: "), m.label, (() => { const sm = this.modelSummaries && this.modelSummaries.get(`${m.spec}|${m.cfg}`); return sm && sm.ran ? h("span.model-sum", { class: sm.bad ? "bad" : "" }, sm.text) : null; })()),
             st.sizes ? h("span.setup-sizes", st.sizes) : null,
+            (() => { const rc = this.reviewCounts && this.reviewCounts.get(`${m.spec}|${m.cfg}`); return rc ? h("span.setup-reviewed", { title: "rules of this setup you have checked off as reviewed" }, `✓ ${rc}`) : null; })(),
             badges.length ? h("span.setup-badges", badges) : null,
             st.note || m.description ? h("span.model-desc", h("span.author-tag", "author's note: "), st.note || m.description) : null,
           ),
         );
+      }
+      // The simple spec(s) this model claims to behave like: once per model (not per setup).
+      const seenRefine = new Set();
+      for (const m of list) {
         for (const link of (this.refineLinks && this.refineLinks.get(`${m.spec}|${m.cfg}`)) || []) {
+          if (seenRefine.has(link.label)) continue;
+          seenRefine.add(link.label);
           const on = this.spec === link.info.path;
           box.append(h("button.model-item.proof-item.refine-link", {
             class: on ? "active" : "",
             title: `${link.info.label}\nGenerated read-only model (not in your folder)`,
-            onclick: () => { this.inducedInfo = link.info; this.selectSpec(link.info.path, link.info.cfg); this.setTab("review"); },
+            onclick: () => { this.inducedInfo = link.info; this.selectSpec(link.info.path, link.info.cfg, { view: "model" }); this.setTab("review"); },
           }, h("span.model-label", `↳ ${link.label}`), h("span.model-desc", "The simpler spec this model claims to behave like")));
         }
       }
       for (const pr of (data.proofs || []).filter((x) => x.spec === spec)) {
         box.append(h("button.model-item.proof-item", {
           title: `${pr.proof}\nTLAPS proof about ${stem(spec)}`,
-          onclick: () => { this.pendingSection = "proofs"; const cfg = this.spec === spec ? this.cfg : this.defaultCfg(spec) || (list[0] && list[0].cfg); this.selectSpec(spec, cfg); this.setTab("review"); if (this.views.review.scrollTo) this.views.review.scrollTo("proofs"); },
+          onclick: () => { this.openModel(spec, "proofs"); if (this.views.review.scrollTo) this.views.review.scrollTo("proofs"); },
         }, h("span.model-label", "Proof — covers every size"), h("span.model-desc", `${pr.label.replace(/^Proof: /, "")} (TLAPS)`)));
       }
       tree.append(box);
@@ -523,6 +584,43 @@ function toggleSidebar() {
   $("#sidebar-toggle").setAttribute("aria-expanded", String(!collapsed));
 }
 
+/**
+ * Notice edits on disk (by the agent or another editor): poll the spec folder's fingerprint and
+ * reload quietly when the page is idle, or offer a "Refresh" banner while you are busy.
+ */
+function setupChangeWatcher() {
+  const banner = h("div.disk-banner", { role: "status", hidden: true },
+    h("span", "The spec changed on disk."), h("button.btn.sm.primary", { type: "button", onclick: () => refreshNow() }, "Refresh"),
+    h("button.icon-btn.small", { type: "button", "aria-label": "Dismiss", onclick: () => { banner.hidden = true; } }, "✕"));
+  document.body.append(banner);
+  let pending = false;
+  const busy = () => {
+    const a = document.activeElement;
+    const typing = a && (a.tagName === "TEXTAREA" || (a.tagName === "INPUT" && /^(text|search|number)$/.test(a.type)) || a.isContentEditable);
+    const editor = app.views.editor;
+    const dirty = editor && editor.dirtyPaths && editor.dirtyPaths().size > 0;
+    const review = app.views.review;
+    return typing || dirty || (review && review.busy);
+  };
+  function refreshNow() {
+    pending = false;
+    banner.hidden = true;
+    app.analyze({ quiet: true });
+    app.emit("disk-change");
+  }
+  setInterval(async () => {
+    if (document.visibilityState !== "visible" || !app.spec || app.spec.startsWith("@induced/") || !app.changeToken) return;
+    try {
+      const d = await get(`/api/changes?path=${encodeURIComponent(app.spec)}&since=${encodeURIComponent(app.changeToken)}`);
+      if (d.changed) { app.changeToken = d.token; pending = true; }
+    } catch { /* server busy or gone: try again later */ }
+    if (pending) {
+      if (busy()) banner.hidden = false;
+      else refreshNow();
+    }
+  }, 3000);
+}
+
 async function main() {
   if (!window.CodeMirror || !window.marked || !window.DOMPurify) {
     throw new Error("vendored libraries (CodeMirror / marked / DOMPurify) failed to load");
@@ -534,7 +632,7 @@ async function main() {
   $("#sidebar-toggle").addEventListener("click", toggleSidebar);
   if (window.innerWidth < 760) toggleSidebar();
   $("#help-btn").addEventListener("click", () => $("#help-dialog").showModal());
-  $("#reanalyze-btn").addEventListener("click", () => app.analyze());
+  $("#reanalyze-btn").addEventListener("click", () => app.analyze({ fresh: true }));
   $("#cfg-select").addEventListener("change", (ev) => app.setCfg(ev.target.value));
   $("#file-filter").addEventListener("input", () => app.renderTree());
   $("#file-filter").addEventListener("keydown", (ev) => {
@@ -546,7 +644,14 @@ async function main() {
   $("#side-models").addEventListener("click", () => app.setSideMode("models"));
   $("#side-files").addEventListener("click", () => app.setSideMode("files"));
   app.setSideMode(app.sideMode);
-  app.on("models", (m) => { app.models = m; app.renderTree(); });
+  app.on("models", (m) => {
+    app.models = m;
+    // Now that we know which model each setup belongs to, drop a setup that belongs to another model
+    // (e.g. from an old link) and refresh the setup picker.
+    if (app.spec && app.cfgBelongsElsewhere(app.spec, app.cfg)) app.setCfg(app.defaultCfg(app.spec));
+    app.renderSpecPicker();
+    app.renderTree();
+  });
 
   // Friendly values: model value -> constant set, and declared variable types.
   const syncValueContext = () => {
@@ -575,6 +680,9 @@ async function main() {
     app.emit("notation");
   });
   syncNotationBtn();
+  app.notes = createNotes(app);
+  app.notes.mountTopbar();
+  app.on("spec", () => { if (app.spec) app.notes.load(app.spec, app.cfg); });
   app.views.review = createReview(app, $("#tab-review"));
   app.views.overview = createOverview(app, $("#tab-overview"));
   app.views.editor = createEditor(app, $("#tab-editor"));
@@ -599,6 +707,7 @@ async function main() {
     if (r.tab && TABS.includes(r.tab) && r.tab !== app.tab) app.setTab(r.tab);
   });
 
+  setupChangeWatcher();
   app.loadHealth();
   await app.loadFiles();
   const route = app.parseHash();
@@ -606,7 +715,7 @@ async function main() {
   let routeCfg = route.cfg;
   if (!spec) {
     const firstModel = app.models && app.models.models && app.models.models.find((m) => m.spec);
-    if (firstModel) { spec = firstModel.spec; routeCfg = firstModel.cfg; }
+    if (firstModel) { spec = firstModel.spec; routeCfg = undefined; }
   }
   if (!spec) {
     const tlas = app.files.filter((f) => f.kind === "tla");

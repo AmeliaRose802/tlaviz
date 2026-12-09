@@ -4,14 +4,17 @@
 /* global CodeMirror */
 import { h, clear } from "./util.js";
 
-const MARKUP = /\{\{path:(def|var|const|action):([^|}]+)\|((?:(?!\}\}).)+)\}\}|\{\{(def|var|const|action):([^}]+)\}\}|`([^`]+)`/g;
+const MARKUP = /\{\{path:([a-z]+):([^|}]+)\|((?:(?!\}\}).)+)\}\}|\{\{(def|var|const|action):([^}]+)\}\}|`([^`]+)`/g;
 
 // Until the analyzer emits {{path:…}} everywhere: a chip directly followed by `[…]` / `.field`
 // text is one lookup, e.g. {{var:nextSeq}}[`client`] → {{path:var:nextSeq|nextSeq[client]}}.
 const GLUE = /\{\{(var|const|def):([^}|]+)\}\}((?:\[(?:[^\[\]{}]|\{\{\w+:[^}]+\}\}|\[(?:[^\[\]{}]|\{\{\w+:[^}]+\}\})*\])+\]|\.[A-Za-z_]\w*)+)/g;
 function glue(text) {
   return String(text || "").replace(GLUE, (m, kind, name, rest) => {
-    const plain = rest.replace(/\{\{\w+:([^}]+)\}\}/g, "$1").replace(/`/g, "").replace(/\s*,\s*/g, ", ");
+    const plain = rest
+      .replace(/\{\{path:[a-z]+:[^|}]+\|([^}]+)\}\}/g, "$1") // nested lookup → its text
+      .replace(/\{\{\w+:([^}]+)\}\}/g, "$1")
+      .replace(/`/g, "").replace(/\s*,\s*/g, ", ");
     return `{{path:${kind}:${name}|${name}${plain}}}`;
   });
 }
@@ -305,6 +308,10 @@ export function refChip(kind, name, ctx = {}) {
 export function pathChip(kind, base, pathText, ctx = {}) {
   const t = String(pathText);
   const rest = t.startsWith(base) ? t.slice(base.length) : t.replace(/^[^[.]*/, "");
+  if (!KIND_TITLE[kind]) {
+    // e.g. a bound name (reply.seq): one pill, nothing to explain
+    return h("code.lit.chip-path.ref-bound", { title: describePath(base, rest) }, h("span.path-base", base), h("span.path-rest", rest));
+  }
   const chip = h("button.chip-ref.chip-path", { class: `ref-${kind}`, type: "button", "data-kind": kind, "data-name": base,
     title: `${describePath(base, rest)} — click to explain ${base}` },
   h("span.path-base", base), h("span.path-rest", rest));

@@ -17,7 +17,8 @@ export function createEditor(app, panel) {
   const revertBtn = h("button.btn", { title: "Discard unsaved changes", onclick: () => revert() }, "↶ Revert");
   const pcalBtn = h("button.btn", { title: "Run the PlusCal translator on this file (saves first)", onclick: () => translate(), hidden: true }, "⚙ Translate PlusCal");
   const checkBtn = h("button.btn", { title: "Save and run TLC", onclick: async () => { if (await saveActive()) { app.setTab("check"); app.views.check.run(); } } }, "▶ Save & check");
-  const toolbar = h("div.toolbar", fileLabel, stateLabel, h("span.grow"), pcalBtn, revertBtn, checkBtn, saveBtn);
+  const commentBtn = h("button.btn", { title: "Select lines, then comment on them (the agent editing the spec can read and reply)", onclick: () => commentOnLines(), disabled: true }, "💬 Comment on lines");
+  const toolbar = h("div.toolbar", fileLabel, stateLabel, h("span.grow"), commentBtn, pcalBtn, revertBtn, checkBtn, saveBtn);
   const tabs = h("div.buffer-tabs", { role: "tablist", "aria-label": "Open files" });
   const cmHost = h("div.editor-cm");
   const pcalOut = h("pre.pcal-output", { hidden: true });
@@ -39,7 +40,7 @@ export function createEditor(app, panel) {
     matchBrackets: true,
     autoCloseBrackets: { pairs: '()[]{}""', explode: "[]{}" },
     styleActiveLine: true,
-    gutters: ["diag-gutter", "CodeMirror-linenumbers"],
+    gutters: ["diag-gutter", "comment-gutter", "CodeMirror-linenumbers"],
     extraKeys: {
       "Ctrl-/": "toggleComment",
       "Cmd-/": "toggleComment",
@@ -54,6 +55,76 @@ export function createEditor(app, panel) {
     if (d) toast(d.message, d.severity === "error" ? "error" : "info", 8000);
   });
   cm.on("changes", () => updateState());
+  cm.on("cursorActivity", () => updateCommentBtn());
+  cm.on("gutterClick", (_cm, line, gutter) => {
+    if (gutter !== "comment-gutter" || !app.notes) return;
+    const t = lineThreadsHere().find((x) => x.anchor.start - 1 <= line && line <= x.anchor.end - 1);
+    if (t) app.notes.openDrawer("all");
+  });
+
+  const dirOf = (p) => (p && p.includes("/") ? p.slice(0, p.lastIndexOf("/") + 1) : "");
+  /** Line comments are kept with the spec of the same folder; null when the file is elsewhere. */
+  function commentSpec() {
+    if (!active || !/\.(tla|cfg)$/.test(active) || active.startsWith("@induced/")) return null;
+    if (app.spec && dirOf(app.spec) === dirOf(active)) return app.spec;
+    return active.endsWith(".tla") ? active : null;
+  }
+  function selectedLines() {
+    const a = cm.getCursor("from");
+    const b = cm.getCursor("to");
+    let end = b.line;
+    if (b.ch === 0 && b.line > a.line) end--;
+    return { start: a.line + 1, end: end + 1 };
+  }
+  function updateCommentBtn() {
+    const ok = !!(app.notes && commentSpec());
+    commentBtn.disabled = !ok;
+    if (ok) {
+      const { start, end } = selectedLines();
+      commentBtn.textContent = `💬 Comment on line${end > start ? `s ${start}–${end}` : ` ${start}`}`;
+    } else commentBtn.textContent = "💬 Comment on lines";
+  }
+  function lineThreadsHere() {
+    if (!app.notes || !active || commentSpec() !== app.notes.spec) return [];
+    const base = active.split("/").pop();
+    return app.notes.lineThreads(base);
+  }
+  function renderCommentGutter() {
+    cm.clearGutter("comment-gutter");
+    for (const t of lineThreadsHere()) {
+      const mk = h("span.comment-marker", { class: t.status, title: `${t.id} (${t.status}): ${t.messages[0] ? t.messages[0].text : ""}` }, "💬");
+      if (t.anchor.start - 1 < cm.lineCount()) cm.setGutterMarker(t.anchor.start - 1, "comment-gutter", mk);
+    }
+  }
+  if (app.notes) app.notes.onChange(renderCommentGutter);
+  async function commentOnLines() {
+    const spec = commentSpec();
+    if (!spec || !app.notes) return;
+    const b = buffers.get(active);
+    if (isDirty(b) && !(await saveActive())) return;
+    const { start, end } = selectedLines();
+    const anchorEl = commentBtn;
+    const { openPopover } = await import("./prose.js");
+    openPopover(anchorEl, `Comment on ${active.split("/").pop()} line${end > start ? `s ${start}–${end}` : ` ${start}`}`, () => {
+      const ta = h("textarea.n-text", { rows: 4, placeholder: "Write a comment for the agent…" });
+      const quote = h("pre.n-quote", cm.getRange({ line: start - 1, ch: 0 }, { line: end - 1, ch: cm.getLine(end - 1).length }));
+      const send = h("button.btn.sm.primary", { type: "button" }, "Post");
+      const go = async () => {
+        if (!ta.value.trim()) return ta.focus();
+        send.disabled = true;
+        try {
+          await app.notes.addThread({ kind: "lines", file: active, start, end }, ta.value.trim(), spec);
+          toast("Comment saved for the agent", "ok", 2000);
+          document.querySelector(".popover .pop-head .btn:last-child")?.click();
+          renderCommentGutter();
+        } catch (e) { toast(`Could not post: ${e.message}`, "error"); send.disabled = false; }
+      };
+      send.addEventListener("click", go);
+      ta.addEventListener("keydown", (ev) => { if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") { ev.preventDefault(); go(); } });
+      setTimeout(() => ta.focus(), 0);
+      return h("div.n-composer", quote, ta, h("div.row", h("span.small.faint", "Saved next to the spec (.tlaviz/comments.json)"), h("span.grow"), send));
+    });
+  }
 
   const isDirty = (b) => b && !b.doc.isClean(b.cleanGen);
 
@@ -142,6 +213,8 @@ export function createEditor(app, panel) {
     renderTabs();
     applyDiagnostics();
     updateState();
+    updateCommentBtn();
+    renderCommentGutter();
     cm.refresh();
     if (line) {
       const pos = { line: Math.max(0, line - 1), ch: Math.max(0, (col || 1) - 1) };
@@ -182,7 +255,7 @@ export function createEditor(app, panel) {
       updateState();
       setStatus(`Saved ${path}`);
       app.emit("saved", path);
-      if (reanalyze && app.spec && /\.(tla|cfg)$/.test(path) && dirname(path) === dirname(app.spec)) app.analyze();
+      if (reanalyze && app.spec && /\.(tla|cfg)$/.test(path) && dirname(path) === dirname(app.spec)) app.analyze({ fresh: true });
       app.loadFiles();
       return true;
     } catch (e) {
@@ -241,7 +314,7 @@ export function createEditor(app, panel) {
       renderDiagnostics();
       if (res.ok) {
         toast("PlusCal translated", "ok", 2000);
-        app.analyze();
+        app.analyze({ fresh: true });
       } else {
         toast("PlusCal translation failed — see the output below the editor", "error");
       }
@@ -343,9 +416,16 @@ export function createEditor(app, panel) {
     const b = buffers.get(active);
     if (b && !isDirty(b)) reload(b);
   });
+  app.on("disk-change", () => {
+    for (const b of buffers.values()) if (!isDirty(b)) reload(b);
+  });
 
   return {
     open,
+    async openAt(path, start, end) {
+      await open(path, start, 1);
+      if (end && end > start) cm.setSelection({ line: start - 1, ch: 0 }, { line: end - 1, ch: cm.getLine(end - 1).length });
+    },
     saveActive,
     dirtyPaths,
     onShow() {

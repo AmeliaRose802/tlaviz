@@ -12,6 +12,21 @@ the source text, because SANY's XML does not export them: ``EXTENDS`` lists,
 ``LOCAL`` markers, theorem keywords, comments (documentation) and PlusCal
 algorithm blocks (which live inside comments).
 
+Comments (documentation)
+------------------------
+* A comment block directly above a definition, THEOREM / LEMMA / PROPOSITION /
+  COROLLARY or ASSUME / AXIOM (no blank line between) is its ``doc``; without one,
+  a trailing ``\\*`` comment on its first line is used.
+* Declared constants / variables: a name's own comment (a trailing ``\\*`` comment
+  when it is alone on its line, else the block directly above its line) wins; the
+  block above the ``CONSTANTS`` / ``VARIABLES`` keyword documents every name of that
+  declaration that has no comment of its own.
+* A comment block followed by a blank line is a *section heading*
+  (``ModuleIR.sections``) for the definitions after it up to the next section or the
+  next definition with its own comment; it is nobody's ``doc``.
+* ``@tlaviz: <template>`` (step label), ``@tlaviz owner: <Name>`` (variables) and
+  ``@tlaviz actor: <Name>`` (actions) lines are annotations, not documentation.
+
 Variable-usage analysis
 -----------------------
 For every expression the analyzer computes an :class:`Effect`:
@@ -460,12 +475,25 @@ def label_template_of(comments: list[_Comment]) -> str | None:
     return None
 
 
+_TLAVIZ_ANN_RE = re.compile(r"^\s*@tlaviz\s+(owner|actor)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*$")
+
+
+def annotation_of(comments: list[_Comment], key: str) -> str | None:
+    """Value of the first ``@tlaviz <key>: <Name>`` line (``key`` is "owner" or "actor")."""
+    for c in comments:
+        for ln in _clean_comment_lines(c):
+            m = _TLAVIZ_ANN_RE.match(ln)
+            if m and m.group(1) == key:
+                return m.group(2)
+    return None
+
+
 def comment_text(comments: list[_Comment]) -> str | None:
     lines: list[str] = []
     for c in comments:
         lines.extend(_clean_comment_lines(c))
     # Tool annotations (e.g. Apalache's "@type: Set(Str);") are not documentation.
-    lines = [ln for ln in lines if not re.match(r"\s*@(type|tlaviz):", ln)]
+    lines = [ln for ln in lines if not re.match(r"\s*@(type:|tlaviz\b)", ln)]
     text = textwrap.dedent("\n".join(lines))
     # Collapse runs of blank lines; strip outer blank lines.
     out: list[str] = []
@@ -1772,6 +1800,10 @@ def _find_def_eq(text: str) -> int:
     return -1
 
 
+# what may precede a declared name on its line for the comment above that line to be its own
+_DECL_PREFIX = r"\s*(?:(?:CONSTANTS?|VARIABLES?)\s*)?(?:[A-Za-z_]\w*\s*(?:\(\s*_(?:\s*,\s*_)*\s*\))?\s*,\s*)*"
+
+
 def _decl_items_on_line(code: str) -> int:
     code = re.sub(r"^\s*(CONSTANTS?|VARIABLES?)\b", "", code)
     depth = 0
@@ -1971,11 +2003,11 @@ class _SpecBuilder:
                     continue
                 kind = tree.decl_kind(uid)
                 name = tree.name(uid) or "?"
-                doc = self.decl_doc(src, ci, loc)
+                doc, owner_ann = self.decl_doc(src, ci, loc)
                 if kind == CONSTANT_KIND:
                     consts.append((loc, Constant(name=name, loc=loc, arity=tree.arity(uid), doc=doc)))
                 elif kind == VARIABLE_KIND:
-                    variables.append((loc, Variable(name=name, loc=loc, doc=doc)))
+                    variables.append((loc, Variable(name=name, loc=loc, doc=doc, owner_annotation=owner_ann)))
             elif tag == "UserDefinedOpKindRef":
                 loc = tree.loc(uid)
                 name = tree.name(uid) or ""
@@ -1990,7 +2022,8 @@ class _SpecBuilder:
                     continue
                 dref = node.find("definition/AssumeDefRef")
                 aname = tree.name(ref_uid(dref)) if dref is not None else None
-                assumes.append((loc, Assumption(loc=loc, source=src.slice_loc(loc), name=aname)))
+                assumes.append((loc, Assumption(loc=loc, source=src.slice_loc(loc), name=aname,
+                                                doc=self.statement_doc(src, ci, loc))))
             elif tag == "TheoremNodeRef":
                 node = tree.node(uid)
                 loc = tree.loc(uid)
@@ -2002,7 +2035,8 @@ class _SpecBuilder:
                 kind = _first_word(text)
                 if kind not in ("THEOREM", "LEMMA", "PROPOSITION", "COROLLARY"):
                     kind = "THEOREM"
-                theorems.append((loc, Theorem(loc=loc, source=text, name=tname, kind=kind)))
+                theorems.append((loc, Theorem(loc=loc, source=text, name=tname, kind=kind,
+                                              doc=self.statement_doc(src, ci, loc))))
             elif tag == "InstanceNode":
                 loc = loc_of(elem)
                 if loc is None or loc.file != fmod:
@@ -2020,7 +2054,58 @@ class _SpecBuilder:
             d = self.build_definition(an, uid, loc, src, ci)
             def_uid[uid] = d
             mod.definitions.append(d)
+        mod.sections = self.sections(src, ci, mod, mloc if mname == fmod or mloc is None or mloc.file == fmod else None)
         return mod
+
+    def statement_doc(self, src: SourceFile, ci: CommentIndex, loc: Loc) -> str | None:
+        """Doc of a THEOREM / LEMMA / ... / ASSUME / AXIOM: the comment block directly above it
+        (no blank line), else a trailing ``\\*`` comment on its first line."""
+        pb = ci.preceding_block(loc.line)
+        if pb:
+            return comment_text(pb)
+        tc = ci.trailing_line_comment(loc.line, src.index(loc.line, loc.col))
+        return comment_text([tc]) if tc is not None else None
+
+    def sections(self, src: SourceFile, ci: CommentIndex, mod: ModuleIR, mloc: Loc | None) -> list:
+        """Comment blocks followed by a blank line (section headings), see ``ModuleIR.sections``."""
+        if mloc is None:
+            return []
+        first, last = mloc.line + 1, mloc.end_line - 1
+        spans = [(d.loc.line, d.loc.end_line) for d in mod.definitions] + \
+                [(t.loc.line, t.loc.end_line) for t in mod.theorems] + \
+                [(a.loc.line, a.loc.end_line) for a in mod.assumptions]
+        out: list[tuple[int, str]] = []
+        j = first
+        while j <= last:
+            if ci.line_kind(j) != "comment":
+                j += 1
+                continue
+            a = j
+            while j <= last and ci.line_kind(j) == "comment":
+                j += 1
+            b = j - 1
+            if ci.line_kind(j) != "blank" or any(l1 < a and b < l2 for l1, l2 in spans):
+                continue
+            cs = [c for c in ci.comments if a <= c.start_line and c.end_line <= b]
+            if not cs or any(_is_marker_comment(c) for c in cs):
+                continue
+            text = comment_text(cs)
+            if text and "\n" not in text:
+                text = text.strip("-=*~ \t") or None  # "---- Client ----" -> "Client"
+            if text and text != mod.doc:
+                out.append((a, text))
+        result = []
+        for i, (line, text) in enumerate(out):
+            nxt = out[i + 1][0] if i + 1 < len(out) else last + 1
+            names: list[str] = []
+            for d in mod.definitions:
+                if not line < d.loc.line < nxt:
+                    continue
+                if names and d.doc is not None:
+                    break  # the next commented definition starts a new group
+                names.append(d.name)
+            result.append((line, text, names))
+        return result
 
     def build_instance(self, an: Analyzer, elem: ET.Element, loc: Loc, src: SourceFile) -> Instance:
         tree = an.tree
@@ -2062,23 +2147,47 @@ class _SpecBuilder:
         inst.substitutions = dict(sorted(subs.items()))
         return inst
 
-    def decl_doc(self, src: SourceFile, ci: CommentIndex, loc: Loc) -> str | None:
+    def decl_doc(self, src: SourceFile, ci: CommentIndex, loc: Loc) -> tuple[str | None, str | None]:
+        """(doc, ``@tlaviz owner:`` annotation) of one declared name.
+
+        Own comment first: a trailing ``\\*`` comment when the name is alone on its line,
+        else the comment block directly above its line when only declared names (or the
+        keyword) precede it there.  Otherwise (and for whatever the own comment lacks) the
+        comment block directly above the CONSTANTS / VARIABLES keyword of its declaration,
+        which thus applies to every name of that declaration."""
         code = ci.code_text(loc.line)
         single = _decl_items_on_line(code) == 1
-        if not single:
-            return None
-        idx = src.index(loc.line, loc.end_col) + 1
-        tc = ci.trailing_line_comment(loc.line, idx)
         before = code[: src.index(loc.line, loc.col)]
-        # A trailing comment on the declaration's own line wins over the block above it.
-        if tc is not None:
-            doc = comment_text([tc])
-            if doc:
-                return doc
-        if re.fullmatch(r"\s*(?:(?:CONSTANTS?|VARIABLES?)\s*)?", before):
-            pb = ci.preceding_block(loc.line)
-            if pb:
-                return comment_text(pb)
+        own: list[_Comment] = []
+        if single:
+            tc = ci.trailing_line_comment(loc.line, src.index(loc.line, loc.end_col) + 1)
+            if tc is not None:
+                own = [tc]
+        if not own and re.fullmatch(_DECL_PREFIX, before):
+            own = ci.preceding_block(loc.line)
+        doc = comment_text(own) if own else None
+        owner = annotation_of(own, "owner") if own else None
+        if doc is None or owner is None:
+            kw = self.decl_keyword_line(ci, loc.line)
+            group = ci.preceding_block(kw) if kw is not None and kw != loc.line else []
+            if group:
+                doc = doc if doc is not None else comment_text(group)
+                owner = owner if owner is not None else annotation_of(group, "owner")
+        return doc, owner
+
+    @staticmethod
+    def decl_keyword_line(ci: CommentIndex, line: int) -> int | None:
+        """Line of the CONSTANTS / VARIABLES keyword whose declaration list contains ``line``."""
+        j = line
+        while j >= 1 and line - j < 500:
+            kind = ci.line_kind(j)
+            if kind == "code":
+                ct = ci.code_text(j)
+                if re.search(r"\b(?:CONSTANTS?|VARIABLES?)\b", ct):
+                    return j
+                if j != line and not re.fullmatch(r"[\s\w,()]*", ct):
+                    return None
+            j -= 1
         return None
 
     def build_definition(self, an: Analyzer, uid: int, loc: Loc, src: SourceFile, ci: CommentIndex) -> Definition:
@@ -2095,12 +2204,15 @@ class _SpecBuilder:
         doc_comments = ci.preceding_block(loc.line)
         doc = comment_text(doc_comments) if doc_comments else None
         label = label_template_of(doc_comments) if doc_comments else None
+        actor_ann = annotation_of(doc_comments, "actor") if doc_comments else None
         eq_line_idx = src.index(loc.line, loc.col)
         tc = ci.trailing_line_comment(loc.line, eq_line_idx)
         if doc is None and tc is not None:
             doc = comment_text([tc])
         if label is None and tc is not None:
             label = label_template_of([tc])
+        if actor_ann is None and tc is not None:
+            actor_ann = annotation_of([tc], "actor")
         eff = an.definition_effect(uid)
         return Definition(
             name=tree.name(uid) or "?",
@@ -2119,6 +2231,7 @@ class _SpecBuilder:
             vars_unchanged=sorted(eff.unchanged),
             uncertain=eff.uncertain,
             label_template=label,
+            actor_annotation=actor_ann,
         )
 
     # ------------------------------------------------------------------

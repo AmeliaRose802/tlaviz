@@ -3,14 +3,14 @@
 // no TLC), /api/review/run (model checker job), /api/witness and /api/explain.
 import { get, post } from "./api.js";
 import { h, append, clear, toast, fmtInt, fmtDuration, basename, stem, actionBase, debounce } from "./util.js";
-import { formatValue, renderValue, changedVars, canon } from "./values.js";
+import { formatValue, renderValue, renderVarTable, changedVars, canon } from "./values.js";
 import { renderProse, renderInlineMarkup, openPopover, highlightTla, refChip, plainText } from "./prose.js";
 import { createDiagram, scrollToEl } from "./markdown.js";
 import { createProofViews } from "./review-proofs.js";
 import { createWhiteboard, createPlayer, designCaption, createMiniMap } from "./design.js";
 import { setStepContext, stepLink, openStepPopover, enhanceStepTexts } from "./step-popover.js";
 import { guaranteesHero, notGuaranteed, matrixBlock, modelSummary, ruleHeader, firstSentence, moreThanFirst, KIND_LABEL } from "./guarantees.js";
-import { refinementPanel, sideBySide, correspondenceBlock, refinementTrustQuestion, describeAbstract, claimStatus } from "./refine.js";
+import { refinementPanel, sideBySide, mappingSummary, correspondenceBlock, refinementTrustQuestion, describeAbstract, claimStatus } from "./refine.js";
 
 const SEV = {
   error: { icon: "✖", label: "Problem", cls: "sev-error" },
@@ -93,9 +93,9 @@ export function createReview(app, panel) {
 
   // -- data loading -------------------------------------------------------------
 
-  async function loadDesign() {
+  async function loadDesign({ quiet = false } = {}) {
     const k = key();
-    D = null;
+    if (!quiet) D = null;
     try {
       const data = await post("/api/design", app.specParams());
       if (k !== key()) return;
@@ -108,16 +108,26 @@ export function createReview(app, panel) {
     if (S) render();
   }
 
-  async function loadStatic() {
+  /** quiet: keep showing the current page while the new data loads (refresh after an edit on disk). */
+  async function loadStatic({ quiet = false } = {}) {
     const k = key();
-    loadDesign();
-    S = null;
-    sErr = null;
-    app.reviewStatic = null;
-    render();
+    loadDesign({ quiet });
+    if (!quiet) {
+      S = null;
+      sErr = null;
+      app.reviewStatic = null;
+      render();
+    }
     try {
       const data = await post("/api/review/static", app.specParams());
       if (k !== key()) return;
+      // A stale answer is the previous analysis: the server is computing the new one.
+      if (data.stale) {
+        setTimeout(() => { if (k === key()) loadStatic({ quiet: true }); }, 2000);
+        if (quiet && S) return;
+      }
+      if (quiet && S && !S.stale && data.token === S.token) return;
+      sErr = null;
       S = data;
       app.reviewStatic = data;
       syncStepContext();
@@ -128,7 +138,14 @@ export function createReview(app, panel) {
       if (k !== key()) return;
       sErr = e;
     }
-    render();
+    keepScroll(render);
+  }
+
+  /** Re-render without jumping: keep the review panel's scroll position. */
+  function keepScroll(fn) {
+    const top = panel.scrollTop;
+    fn();
+    panel.scrollTop = top;
   }
 
   function syncStepContext() {
@@ -179,15 +196,30 @@ export function createReview(app, panel) {
       ctx, sevChip, labelOf,
       onHover: (vars) => { if (wb) wb.highlightVars(vars && vars.size ? vars : null); },
       sourceToggle: (name) => defSourceToggle(name),
-      onJump: (kind) => { const el = sections[kind === "proof" ? "proofs" : "wrong"]; if (el) scrollToEl(el); },
+      onJump: (kind, source) => {
+        if (kind === "violation" && modelView()) { app.openSetup(app.spec, source, "wrong"); return; }
+        const el = sections[kind === "proof" ? "proofs" : "wrong"]; if (el) scrollToEl(el);
+      },
+      canJump: (kind, e) => kind !== "violation" || modelView() || (e.source === app.cfg && canShowWrong()),
+      mappingFor: (g) => { if (g.kind !== "refinement") return null; const r = claimRefinement(g.name) || refinementsNow().find((x) => (x.claim_definitions || []).includes(g.name)); const ms = r ? mappingSummary(r) : null; return ms ? { ...ms, onClick: () => { const el = sections.refine || document.getElementById("rv-sec-refine"); if (el) scrollToEl(el); } } : null; },
       onCheckSetups: (cfgs) => { if (!checkAll || checkAll.state !== "running") startCheckAll(cfgs); },
     }));
+    if (app.notes && S && !S.induced) {
+      for (const card of wrap.querySelectorAll("details.g-card")) {
+        const name = card.id.replace(/^rv-g-/, "");
+        const g = (G.guarantees || []).find((x) => String(x.name).replace(/[^\w-]/g, "_") === name);
+        if (!g || g.kind === "refinement") continue;
+        app.notes.decorate(card, "rule", g.name, { tools: card.querySelector(".g-title-row"), area: card.querySelector(".g-card-main") });
+      }
+      const groups = wrap.querySelector(".g-groups");
+      if (groups) app.notes.groupReviewed(groups);
+    }
     const ng = notGuaranteed(G, { ctx, sevChip });
     const mx = matrixBlock(G, {
       labelOf, checkAll,
       onCheckAll: () => startCheckAll(),
       onCancel: () => checkAll && post(`/api/jobs/${checkAll.job}/cancel`, {}).catch(() => {}),
-      onCellClick: (cfg) => { if (cfg !== app.cfg) app.selectSpec(app.spec, cfg); },
+      onCellClick: (cfg) => app.openSetup(app.spec, cfg),
     });
     if (ng || mx) wrap.append(h("div.g-below", ng, mx));
     return wrap;
@@ -246,7 +278,7 @@ export function createReview(app, panel) {
     try {
       const info = await ensureInduced();
       app.inducedInfo = info;
-      app.selectSpec(info.path, info.cfg);
+      app.selectSpec(info.path, info.cfg, { view: "model" });
       app.setTab("review");
     } catch (e) {
       toast(`Cannot open the simple spec: ${e.message}`, "error", 8000);
@@ -258,7 +290,7 @@ export function createReview(app, panel) {
     const st = (S && S.refinements) || [];
     return st.map((r) => {
       const dyn = rep && (rep.refinements || []).find((x) => x.abstract_module === r.abstract_module);
-      return dyn ? { ...r, ...dyn, abstract_doc: r.abstract_doc, abstract_rel: r.abstract_rel, mapping_mermaid: r.mapping_mermaid } : r;
+      return dyn ? { ...r, ...dyn, abstract_doc: r.abstract_doc, abstract_rel: r.abstract_rel, mapping_mermaid: r.mapping_mermaid, mapping: r.mapping, abstract_variable_docs: r.abstract_variable_docs } : r;
     });
   }
 
@@ -270,15 +302,21 @@ export function createReview(app, panel) {
       body.push(h("h3", `${ref.abstract_module} ↔ ${stem(app.spec)}`));
       if (refine && refine.state === "loading") body.push(h("div.loading-overlay", h("span.spinner"), "Preparing the simple spec…"));
       if (refine && refine.state === "error") body.push(h("p.warn-text.small", `The simple spec's own design could not be prepared: ${refine.error}`));
+      const cs = currentSetup();
       body.push(sideBySide(ref, {
-        absDesign: refine && refine.absDesign, implDesign: D && D.design, ctx, mappingMermaid: ref.mapping_mermaid,
-        onHover: (vars) => { if (wb) wb.highlightVars(vars && vars.size ? vars : null); },
+        absDesign: refine && refine.absDesign, ctx, mappingMermaid: ref.mapping_mermaid,
+        setupConstants: cs ? cs.constants : null,
       }));
-      const absActions = refine && refine.absDesign ? refine.absDesign.actions.map((a) => a.action) : [];
-      body.push(correspondenceBlock(ref, { ctx, sevChip, abstractActions: absActions, correspondenceMermaid: ref.correspondence_mermaid }));
-      for (const n of ref.notes || []) body.push(h("p.small.muted", n));
+      if (modelView()) {
+        const by = (ref.checked_by_cfg || []).map((c) => basename(c).replace(/\.cfg$/, ""));
+        body.push(h("div.rv-block", h("h3", "Which steps do what in the simple spec"),
+          h("p.muted", "This is counted per setup: open a setup that checks the claim", by.length ? ` (${by.join(", ")})` : "", " and run it to see which steps of this model perform which step of the simple spec.")));
+      } else {
+        const absActions = refine && refine.absDesign ? refine.absDesign.actions.map((a) => a.action) : [];
+        body.push(correspondenceBlock(ref, { ctx, sevChip, abstractActions: absActions, correspondenceMermaid: ref.correspondence_mermaid, stepLink: (n) => stepLink(n) }));
+      }
     }
-    return section("refine", "Simple spec ↔ this model", "Hover a value of the simple spec to see which parts of this model it is computed from.", ...body);
+    return section("refine", "Simple spec ↔ this model", "How each value of the simple spec is computed from this model's state, and which steps of this model perform which simple-spec step.", ...body);
   }
 
   async function loadModels() {
@@ -297,6 +335,7 @@ export function createReview(app, panel) {
       runs.set(key(), run);
       witnesses.clear();
       explainCache = new Map();
+      startCache = null;
       render();
       poll();
     } catch (e) {
@@ -427,7 +466,7 @@ export function createReview(app, panel) {
     const others = otherModels().sort((a, b) => (a === "Default setup" ? -1 : b === "Default setup" ? 1 : 0));
     const list = others.length > 3 ? `${others.slice(0, 3).join(", ")}, …` : others.join(", ");
     return h("p.model-hint", "ⓘ This may be intentional: a model can deliberately leave out part of the system. ",
-      others.length ? `Check another model (${list}) to see ${what} exercised.` : `A different or larger model setup would be needed to see ${what} exercised.`);
+      others.length ? `Check another setup (${list}) to see ${what} exercised.` : `A different or larger setup would be needed to see ${what} exercised.`);
   }
 
   // -- helpers over the IR / static data ------------------------------------------------
@@ -437,17 +476,39 @@ export function createReview(app, panel) {
     const hit = app.definitionIndex().get(actionBase(name));
     return hit ? hit.def : null;
   }
-  const report = () => (run && run.state !== "running" ? run.report : null);
+  const modelView = () => app.reviewView === "model";
+  const report = () => (!modelView() && run && run.state !== "running" ? run.report : null);
+  // Rules of the whole model (every setup) on the model page; the setup's own list elsewhere.
+  const ruleNames = () => (modelView() && S && S.model_invariant_names ? S.model_invariant_names : (S && S.invariant_names) || []);
+  const propNames = () => (modelView() && S && S.model_property_names ? S.model_property_names : (S && S.property_names) || []);
   const findings = () => {
     const rep = report();
     const list = (rep && rep.findings) || (S && S.findings) || [];
     return [...list].sort((a, b) => (SEV_ORDER[a.severity] ?? 9) - (SEV_ORDER[b.severity] ?? 9));
   };
   const actionNames = () => Object.keys((S && S.actions) || {});
+  // The model's own modules: the root module and the modules it EXTENDS (transitively). Modules it
+  // only INSTANCEs (e.g. the simpler spec it refines into) are other systems: their variables and
+  // rules are not part of this model.
+  const ownModules = () => {
+    const mods = (ir() && ir().modules) || {};
+    const root = ir() && ir().root;
+    const out = [];
+    const seen = new Set();
+    const todo = root ? [root] : [];
+    while (todo.length) {
+      const name = todo.pop();
+      if (seen.has(name) || !mods[name]) continue;
+      seen.add(name);
+      out.push(mods[name]);
+      for (const e of mods[name].extends || []) todo.push(e);
+    }
+    return out;
+  };
   const varNames = () => {
-    const fromIr = app.rootModule ? (ir().modules ? Object.values(ir().modules).flatMap((m) => (m.variables || []).map((v) => v.name)) : []) : [];
+    const own = ownModules().flatMap((m) => (m.variables || []).map((v) => v.name));
     const fromS = Object.keys((S && S.variables) || {});
-    return [...new Set([...fromIr, ...fromS])];
+    return [...new Set([...own, ...fromS])];
   };
   function modifies(action) {
     const vs = S && S.variables ? Object.values(S.variables) : [];
@@ -613,7 +674,7 @@ export function createReview(app, panel) {
       h("tbody", list.map((st) => {
         const cmap = new Map(st.constants.map((c) => [c.name, c]));
         const res = st.last_result ? RES[st.last_result.verdict] || RES.partial : null;
-        return h("tr", { class: st.cfg === app.cfg ? "current" : "", onclick: () => { if (st.cfg !== app.cfg) app.selectSpec(app.spec, st.cfg); }, title: st.note ? `Author's note (not verified): ${st.note}` : st.cfg },
+        return h("tr", { class: !modelView() && st.cfg === app.cfg ? "current" : "", onclick: () => app.openSetup(app.spec, st.cfg), title: `Open setup ${st.label}${st.note ? `\nAuthor's note (not verified): ${st.note}` : ""}` },
           h("td.setup-name", h("strong", st.label), h("div.small.faint", basename(st.cfg))),
           shown.map((n) => { const c = cmap.get(n); return h("td", { class: c && c.differs ? "differs" : "" }, c ? (String(c.value).startsWith("<-") ? h("span.faint", c.phrase) : c.count !== null ? String(c.value).replace(/^\{|\}$/g, "").trim() || "none" : c.value) : h("span.faint", "—")); }),
           h("td", st.behavior, st.fairness ? h("span.setup-badge", " fairness") : null),
@@ -621,30 +682,134 @@ export function createReview(app, panel) {
           h("td", { title: `checked: ${st.invariants.join(", ") || "none"}${st.properties.length ? `\neventually: ${st.properties.join(", ")}` : ""}` }, `${st.invariants.length}/${unionInv.length}`, st.properties.length ? h("span.small.faint", ` +${st.properties.length} eventually`) : null),
           h("td", res ? sevChip(res[0], res[1]) : h("span.status-pending", "not run"), st.last_result && st.last_result.states != null ? h("div.small.faint", `${fmtInt(st.last_result.states)} states`) : null));
       })));
-    const diffs = h("div.setup-diffs", list.map((st) => h("details.setup-diff", { open: st.cfg === app.cfg },
+    const diffs = h("div.setup-diffs", list.map((st) => h("details.setup-diff", { open: false },
       h("summary", h("strong", st.label), st.note ? h("span.small.muted", [" — ", h("span.author-tag", "author's note: "), st.note.length > 140 ? st.note.slice(0, 137) + "…" : st.note]) : null),
       h("ul", (st.differences || []).map((d) => h("li", d))))));
-    return section("setups", "Setups of this model", "Each setup is one .cfg file: the same model checked with different sizes and rules. Results only hold for the sizes of the setup that produced them. Click a row to switch setup.",
-      h("div.setups-scroll", table), diffs);
+    const running = checkAll && checkAll.state === "running";
+    const tools = h("div.row.setups-tools",
+      running ? h("span.small.muted", checkAll.progress || "Checking…") : null, h("span.grow"),
+      running ? h("button.btn.sm", { onclick: () => post(`/api/jobs/${checkAll.job}/cancel`, {}).catch(() => {}) }, "Cancel")
+        : h("button.btn.sm.primary", { onclick: () => startCheckAll(), title: "Run the model checker on every setup of this model (each with a time limit)" }, "▶ Check all setups"));
+    return section("setups", "Setups of this model", "Each setup is one .cfg file: the same model checked with different sizes and rules. Results only hold for the sizes of the setup that produced them. Click a row to open that setup: its parameters and its result.",
+      tools, h("div.setups-scroll", table), diffs);
   }
 
   function header() {
-    const m = models && models.models ? models.models.find((x) => x.spec === app.spec && (x.cfg || "") === (app.cfg || "")) : null;
     const modDoc = app.rootModule && app.rootModule.doc ? app.rootModule.doc.split(/\n\s*\n/)[0] : null;
-    return h(
-      "header.rv-header",
-      h("div.rv-kicker", "Reviewing"),
-      h("h1", h("span.rv-word", "Model "), stem(app.spec), app.cfg ? h("span.rv-model", " — Setup: ", m ? m.label : basename(app.cfg).replace(/\.cfg$/, ""), h("span.rv-cfg", ` (${basename(app.cfg)})`)) : null),
-      setupSizes() ? h("p.rv-sizes", "Sizes in this setup: ", h("span.mono", setupSizes())) : null,
-      m && (m.setup && m.setup.note || m.description) ? h("p.rv-desc", h("span.author-tag", "author's note: "), (m.setup && m.setup.note) || m.description) : null,
-      modDoc ? h("p.rv-desc.muted", cut(modDoc.replace(/\s+/g, " "), 300)) : null,
-      h(
-        "div.rv-meta",
-        h("span", "Spec ", h("code", basename(app.spec))),
-        app.cfg ? h("span", "Setup ", h("code", basename(app.cfg))) : h("span.warn-text", "No setup (.cfg) selected — the model checker cannot run"),
-        h("button.linklike", { onclick: (ev) => openGlossary(ev.currentTarget) }, "What do these words mean?"),
-      ),
-    );
+    if (modelView()) {
+      const n = SD && SD.setups ? SD.setups.length : null;
+      return h("header.rv-header",
+        h("div.rv-kicker", "Model review"),
+        h("h1", h("span.rv-word", "Model "), stem(app.spec)),
+        modDoc ? h("p.rv-desc.muted", cut(modDoc.replace(/\s+/g, " "), 300)) : null,
+        h("div.rv-meta",
+          h("span", "Spec ", h("code", basename(app.spec))),
+          n != null ? h("span", `${n} setup${n === 1 ? "" : "s"} — everything about the model is reviewed here; each setup has a short page with its parameters and result`) : null,
+          h("button.linklike", { onclick: (ev) => openGlossary(ev.currentTarget) }, "What do these words mean?")));
+    }
+    const st = currentSetup();
+    const m = models && models.models ? models.models.find((x) => x.spec === app.spec && (x.cfg || "") === (app.cfg || "")) : null;
+    const label = st ? st.label : m ? m.label : basename(app.cfg || "").replace(/\.cfg$/, "");
+    const head = h("header.rv-header",
+      h("button.linklike.rv-back", { onclick: () => app.openModel(app.spec) }, `← Back to the model review (${stem(app.spec)})`),
+      h("div.rv-kicker", "Setup"),
+      h("h1", h("span.rv-word", "Setup "), label, h("span.rv-model", " of model ", stem(app.spec)), h("span.rv-cfg", ` (${basename(app.cfg || "")})`)),
+      h("div.rv-meta",
+        app.cfg ? h("span", "Setup file ", h("code", basename(app.cfg))) : h("span.warn-text", "No setup (.cfg) selected — the model checker cannot run"),
+        h("button.linklike", { onclick: (ev) => openGlossary(ev.currentTarget) }, "What do these words mean?")),
+      h("div.rv-head-tools"));
+    if (app.notes && app.cfg && S && !S.induced) app.notes.decorate(head, "setup", app.cfg, { tools: head.querySelector(".rv-head-tools") });
+    return head;
+  }
+
+  // Setup page ------------------------------------------------------------------------------
+
+  function cardLink(kind, name) {
+    return h("button.linklike", { title: `Open the card of ${name} on the model review`, onclick: () => { app.pendingAnchor = domId(kind, name); app.openModel(app.spec); } }, name);
+  }
+
+  function parametersSection() {
+    const st = currentSetup();
+    if (!st) return section("params", "Parameters of this setup", null, h("div.loading-overlay", h("span.spinner"), "Reading the setup…"));
+    const rows = st.constants.map((c) => h("tr", { class: c.differs ? "differs" : "" },
+      h("td.var", h("span.vname", c.name)),
+      h("td.mono", c.value),
+      h("td", c.phrase && c.phrase !== c.value ? c.phrase : "", c.differs ? h("span.setup-badge.differs-tag", " differs from other setups") : null)));
+    const table = h("table.vtable.params-table", h("thead", h("tr", h("th", "Constant"), h("th", "Value in this setup"), h("th", "Meaning"))), h("tbody", rows));
+    return section("params", "Parameters of this setup", "What this setup decides: the sizes, the replaced definitions and how the model is explored. Highlighted rows differ from the model's other setups.",
+      st.note ? h("p.rv-desc", h("span.author-tag", "author's note (unverified): "), st.note) : null,
+      h("ul.params-facts",
+        h("li", "Explores ", h("code", st.behavior || "Spec"), st.fairness ? " — with fairness assumptions (steps that stay possible eventually happen)" : ""),
+        h("li", st.deadlock_checked ? "Reports stuck states (where no step is possible)" : h("span.warn-text", "Does not report stuck states (deadlock check off)")),
+        (st.constraints || []).length ? h("li", "Limits exploration with: ", st.constraints.map((c, i) => [i ? ", " : "", h("code", c)])) : null),
+      h("div.setups-scroll", table),
+      (st.differences || []).length ? h("details.setup-diff", h("summary", "How it differs from the other setups"), h("ul", st.differences.map((d) => h("li", d)))) : null);
+  }
+
+  function checksSection() {
+    const st = currentSetup();
+    const invs = st ? st.invariants : ((S && S.invariant_names) || []);
+    const props = st ? st.properties : ((S && S.property_names) || []);
+    const norm = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const head = (n) => {
+      const hl = S && S.headlines && S.headlines[n];
+      const dt = S && S.doc_titles && S.doc_titles[n];
+      if (hl && norm(hl) !== norm(n)) return h("span.muted", " — ", renderInlineMarkup(hl, ctx));
+      return dt ? h("span.muted", " — ", dt, h("span.small.faint", " (author's description)")) : null;
+    };
+    const allInv = (S && S.model_invariant_names) || invs;
+    const allProp = (S && S.model_property_names) || props;
+    const notChecked = [...allInv.filter((n) => !invs.includes(n)), ...allProp.filter((n) => !props.includes(n))];
+    return section("checks", "What this setup checks", "Rules are reviewed once, on the model review page; click a name to open its card there.",
+      invs.length ? h("ul.checks-list", invs.map((n) => h("li", cardLink("inv", n), head(n)))) : h("p.warn-text", "This setup checks no rule that must always hold."),
+      props.length ? [h("h3", "Things that must eventually happen"), h("ul.checks-list", props.map((n) => h("li", cardLink("prop", n), head(n))))] : null,
+      notChecked.length ? h("p.small", h("strong", "Not checked in this setup: "), notChecked.map((n, i) => [i ? ", " : "", cardLink(allInv.includes(n) ? "inv" : "prop", n)])) : null);
+  }
+
+  function setupFindingsSection() {
+    const rep = report();
+    if (!rep) return null;
+    const body = [];
+    const never = actionNames().filter((a) => coverage(a) === 0);
+    if (never.length) body.push(h("div.rv-block", h("h3", "Steps that never happen in this setup"), h("p.small", never.map((a, i) => [i ? ", " : "", stepLink(a)])), modelHint("these steps")));
+    const vac = (rep.vacuity || []).filter((v, i, all) => v.reachable === false && all.findIndex((x) => x.invariant === v.invariant) === i);
+    if (vac.length) body.push(h("div.rv-block", h("h3", "Rules that are never really tested here"), h("ul.gaps", vac.map((v) => h("li", sevChip("warning", "Vacuous"), " ", cardLink("inv", v.invariant), ": its “if” part never happens in this setup.")))));
+    for (const ref of refinementsNow().filter((r) => (rep.refinements || []).some((x) => x.abstract_module === r.abstract_module))) {
+      const absActions = refine && refine.absDesign ? refine.absDesign.actions.map((a) => a.action) : [];
+      body.push(correspondenceBlock(ref, { ctx, sevChip, abstractActions: absActions, correspondenceMermaid: ref.correspondence_mermaid, stepLink: (n) => stepLink(n) }));
+    }
+    const mut = pv().mutationsSection(rep.mutations);
+    if (mut) body.push(mut);
+    return body.length ? section("setup-findings", "Also found in this setup", null, ...body) : null;
+  }
+
+  function renderSetupPage() {
+    if (S.errors && Object.keys(S.errors).length) {
+      root.append(h("details.rv-errors", h("summary", `Some parts of the review are unavailable (${Object.keys(S.errors).join(", ")})`), h("pre.log", Object.entries(S.errors).map(([k, v]) => `${k}: ${v}`).join("\n"))));
+    }
+    root.append(parametersSection(), checksSection());
+    verdict();
+    root.append(section("result", "Result of this setup", null, verdictBox));
+    for (const s of [wrongSection(), setupFindingsSection()].filter(Boolean)) root.append(s);
+    applyPending();
+  }
+
+  function applyPending() {
+    if (app.pendingSection && sections[app.pendingSection]) {
+      // Re-applied by every render for a moment: data for a newly selected model arrives in several renders.
+      const target = sections[app.pendingSection];
+      requestAnimationFrame(() => target.scrollIntoView({ block: "start" }));
+      if (!app.pendingTimer) app.pendingTimer = setTimeout(() => { app.pendingSection = null; app.pendingTimer = null; }, 2000);
+    }
+    if (app.pendingAnchor) {
+      const el = root.querySelector(`#${CSS.escape(app.pendingAnchor)}`);
+      if (el) {
+        const grp = el.closest("details.n-reviewed-group");
+        if (grp) grp.open = true;
+        requestAnimationFrame(() => { el.scrollIntoView({ block: "center" }); el.classList.add("n-flash"); setTimeout(() => el.classList.remove("n-flash"), 1600); });
+        if (!app.anchorTimer) app.anchorTimer = setTimeout(() => { app.pendingAnchor = null; app.anchorTimer = null; }, 1500);
+      }
+    }
   }
 
   // Verdict -------------------------------------------------------------------------------
@@ -787,7 +952,7 @@ export function createReview(app, panel) {
       for (const v of vars) grid.append(variableCard(v));
       body.push(h("div.rv-block", h("h3", "What the system remembers (state)"), h("p.rv-hint", `${vars.length} variable${vars.length === 1 ? "" : "s"}. Together they make up one “state”.`), grid));
     }
-    if (actionNames().length && vars.length) body.push(h("div.rv-block", h("h3", "Who changes what"), h("p.rv-hint", "Steps on the left, state on the right. A solid line means the step can change that variable; a dotted line means it only looks at it. Click anything to highlight its connections."), interactionDiagram()));
+    if (actionNames().length && vars.length) body.push(h("div.rv-block", h("h3", "Who changes what"), h("p.rv-hint", "Which steps change (or only read) which pieces of state. Click a step or a variable to see just its connections."), interactionDiagram()));
     const sms = (ir() && ir().state_machines) || [];
     for (const sm of sms) body.push(stateMachineBlock(sm));
     if (app.cfg) body.push(lifecycleBlock());
@@ -796,90 +961,198 @@ export function createReview(app, panel) {
 
   function variableCard(name) {
     const v = (S.variables || {})[name] || {};
-    return h(
+    const nameRow = h("div.vcard-name", h("code", name), h("span.grow"));
+    const card = h(
       "article.vcard",
       { id: domId("var", name) },
-      h("div.vcard-name", h("code", name)),
+      nameRow,
       v.doc ? h("p.doc", v.doc) : null,
       v.type_prose ? h("div.vline", h("span.vlabel", "Holds"), renderProse(v.type_prose, ctx)) : null,
       v.initial ? h("div.vline", h("span.vlabel", "Starts as"), renderProse(v.initial, ctx)) : null,
       h("div.vline", h("span.vlabel", "Changed by"),
         v.modified_by && v.modified_by.length ? h("span.chips", v.modified_by.map((a) => refChip("action", a, ctx))) : h("span.muted", "nothing — it never changes")),
     );
+    if (app.notes && S && !S.induced) app.notes.decorate(card, "variable", name, { tools: nameRow });
+    return card;
   }
 
+  // "Who changes what": a step × variable matrix (default when big) and a line view that is focused
+  // on one step / variable (default only for small specs). Grouping by participant comes from the
+  // design model (D.design) when it is loaded; ordering is deterministic.
   function interactionDiagram() {
     const acts = actionNames();
     const vars = varNames();
-    const rowH = 34, pad = 14;
-    const leftW = Math.max(120, Math.min(260, Math.max(...acts.map((a) => a.length)) * 8 + 28));
-    const rightW = Math.max(100, Math.min(240, Math.max(...vars.map((v) => v.length)) * 8 + 28));
-    const gapW = 260;
-    const W = leftW + gapW + rightW + pad * 2;
-    const H = Math.max(acts.length, vars.length) * rowH + pad * 2;
-    const ay = (i) => pad + (H - pad * 2 - acts.length * rowH) / 2 + i * rowH + rowH / 2;
-    const vy = (i) => pad + (H - pad * 2 - vars.length * rowH) / 2 + i * rowH + rowH / 2;
-    const NS = "http://www.w3.org/2000/svg";
-    const s = (tag, attrs, ...kids) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v); kids.forEach((k) => k && e.append(k)); return e; };
-    const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, class: "ia-svg", role: "img", "aria-label": "Which steps change which variables" });
-    svg.style.maxWidth = `${Math.round(W * 1.1)}px`;
-    const edges = [];
-    acts.forEach((a, i) => {
-      const mod = new Set(modifies(a));
-      const rd = reads(a).filter((v) => !mod.has(v));
-      for (const [v, kind] of [...[...mod].map((v) => [v, "w"]), ...rd.map((v) => [v, "r"])]) {
-        const j = vars.indexOf(v);
-        if (j < 0) continue;
-        const x1 = pad + leftW, y1 = ay(i), x2 = pad + leftW + gapW, y2 = vy(j);
-        const p = s("path", { d: `M${x1},${y1} C${x1 + gapW / 2},${y1} ${x2 - gapW / 2},${y2} ${x2},${y2}`, class: `ia-edge ${kind === "w" ? "write" : "read"}` });
-        p.dataset.a = a;
-        p.dataset.v = v;
-        edges.push(p);
-        svg.append(p);
-      }
-    });
-    const nodes = [];
-    const node = (x, y, w, label, kind, name) => {
-      const g = s("g", { class: `ia-node ${kind}`, tabindex: "0", role: "button", "aria-label": `${kind === "act" ? "Step" : "Variable"} ${name}` });
-      g.append(s("rect", { x, y: y - 13, width: w, height: 26, rx: 13 }), s("text", { x: x + w / 2, y: y + 4, "text-anchor": "middle" }, document.createTextNode(label)));
-      g.dataset.kind = kind;
-      g.dataset.name = name;
-      const pick = () => { highlight = highlight && highlight.kind === kind && highlight.name === name ? null : { kind, name }; applyIa(); };
-      g.addEventListener("click", pick);
-      g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); } });
-      nodes.push(g);
-      svg.append(g);
-    };
-    acts.forEach((a, i) => node(pad, ay(i), leftW, cut(a, 30), "act", a));
-    vars.forEach((v, i) => node(pad + leftW + gapW, vy(i), rightW, cut(v, 28), "var", v));
-    const caption = h("div.ia-caption", "Click a step or a variable.");
-    function applyIa() {
-      const hl = highlight;
-      const linked = new Set();
-      for (const e of edges) {
-        const on = hl && ((hl.kind === "act" && e.dataset.a === hl.name) || (hl.kind === "var" && e.dataset.v === hl.name));
-        e.classList.toggle("on", !!on);
-        e.classList.toggle("dim", !!hl && !on);
-        if (on) { linked.add("act:" + e.dataset.a); linked.add("var:" + e.dataset.v); }
-      }
-      for (const n of nodes) {
-        const id = `${n.dataset.kind}:${n.dataset.name}`;
-        n.classList.toggle("sel", !!hl && hl.kind === n.dataset.kind && hl.name === n.dataset.name);
-        n.classList.toggle("dim", !!hl && !linked.has(id) && !(hl.kind === n.dataset.kind && hl.name === n.dataset.name));
-      }
-      clear(caption);
-      if (!hl) caption.append("Click a step or a variable.");
-      else if (hl.kind === "act") {
-        const m = modifies(hl.name), r = reads(hl.name).filter((v) => !m.includes(v));
-        append(caption, [refChip("action", hl.name, ctx), m.length ? [" can change ", ...joinChips(m.map((v) => refChip("var", v, ctx)))] : " changes nothing", r.length ? [" and looks at ", ...joinChips(r.map((v) => refChip("var", v, ctx)))] : "", "."]);
-      } else {
-        const w = actionNames().filter((a) => modifies(a).includes(hl.name));
-        const r = actionNames().filter((a) => !modifies(a).includes(hl.name) && reads(a).includes(hl.name));
-        append(caption, [refChip("var", hl.name, ctx), w.length ? [" is changed by ", ...joinChips(w.map((a) => refChip("action", a, ctx)))] : " is never changed", r.length ? [" and read by ", ...joinChips(r.map((a) => refChip("action", a, ctx)))] : "", "."]);
-      }
+    const big = acts.length * vars.length > 150;
+    const root = h("div.ia");
+    let mode = big ? { view: "matrix" } : { view: "lines", focus: null };
+    const mods = new Map(acts.map((a) => [a, new Set(modifies(a))]));
+    const rds = new Map(acts.map((a) => [a, new Set(reads(a).filter((v) => !mods.get(a).has(v)))]));
+    const go = (m) => { mode = m; highlight = m.focus || null; render(); };
+
+    function grouping() {
+      const design = D && D.design ? D.design : null;
+      const actorOrder = design ? design.actors.map((a) => a.name) : [];
+      const actorOf = new Map(design ? design.actions.map((r) => [r.action, r.actor && actorOrder.includes(r.actor) ? r.actor : null]) : []);
+      const ownerOf = new Map(design ? design.state.map((p) => [p.variable, p.owner && actorOrder.includes(p.owner) ? p.owner : null]) : []);
+      const rank = (g) => (g === null ? actorOrder.length : actorOrder.indexOf(g));
+      const vIdx = new Map(vars.map((v, i) => [v, i]));
+      const vOrder = [...vars].sort((x, y) => rank(ownerOf.get(x) ?? null) - rank(ownerOf.get(y) ?? null) || vIdx.get(x) - vIdx.get(y));
+      const col = new Map(vOrder.map((v, i) => [v, i]));
+      const sig = (a) => [...mods.get(a)].map((v) => col.get(v)).filter((i) => i !== undefined).sort((p, q) => p - q);
+      const cmpSig = (p, q) => { for (let i = 0; i < Math.min(p.length, q.length); i++) if (p[i] !== q[i]) return p[i] - q[i]; return p.length - q.length; };
+      const aIdx = new Map(acts.map((a, i) => [a, i]));
+      const aOrder = [...acts].sort((x, y) => rank(actorOf.get(x) ?? null) - rank(actorOf.get(y) ?? null) || cmpSig(sig(x), sig(y)) || aIdx.get(x) - aIdx.get(y));
+      return { vOrder, aOrder, grouped: actorOrder.length > 0,
+        vGroup: (v) => ownerOf.get(v) ?? null, aGroup: (a) => actorOf.get(a) ?? null };
     }
-    setTimeout(applyIa);
-    return h("div.ia", h("div.ia-scroll", svg), caption);
+
+    function matrixView() {
+      const { vOrder, aOrder, vGroup, aGroup, grouped } = grouping();
+      const table = h("table.iam", { role: "grid", "aria-label": "Which steps change which variables" });
+      const thead = h("thead");
+      if (grouped) {
+        const tr = h("tr.iam-groups", h("th.iam-corner"));
+        let i = 0;
+        while (i < vOrder.length) {
+          const g = vGroup(vOrder[i]);
+          let n = 0;
+          while (i + n < vOrder.length && vGroup(vOrder[i + n]) === g) n++;
+          tr.append(h("th.iam-group", { colSpan: n }, g ? `state of ${g}` : "shared state"));
+          i += n;
+        }
+        thead.append(tr);
+      }
+      const hr = h("tr", h("th.iam-corner", h("span.muted.small", "step ╲ variable")));
+      vOrder.forEach((v, j) => hr.append(h("th.iam-col", { "data-col": j, scope: "col" },
+        h("button.iam-vname", { type: "button", title: `Show only what touches ${v}`, onclick: () => go({ view: "lines", focus: { kind: "var", name: v }, from: "matrix" }) }, v))));
+      thead.append(hr);
+      const tbody = h("tbody");
+      let lastG;
+      for (const a of aOrder) {
+        const g = aGroup(a);
+        if (grouped && g !== lastG) tbody.append(h("tr.iam-rowgroup", h("th", { colSpan: vOrder.length + 1, scope: "rowgroup" }, g ? `steps of ${g}` : "steps not tied to one participant")));
+        lastG = g;
+        const tr = h("tr", h("th.iam-row", { scope: "row" },
+          h("button.iam-aname", { type: "button", title: `Show only what ${a} touches`, onclick: () => go({ view: "lines", focus: { kind: "act", name: a }, from: "matrix" }) }, a)));
+        vOrder.forEach((v, j) => {
+          const w = mods.get(a).has(v), r = rds.get(a).has(v);
+          tr.append(h("td.iam-cell", { "data-col": j, class: w ? "w" : r ? "r" : "", title: w ? `${a} changes ${v}` : r ? `${a} only reads ${v}` : "" }, w ? "●" : r ? "○" : ""));
+        });
+        tbody.append(tr);
+      }
+      table.append(thead, tbody);
+      // row / column hover highlight
+      let hot = null;
+      table.addEventListener("mouseover", (ev) => {
+        const cell = ev.target.closest("td.iam-cell, th.iam-col");
+        const col = cell ? cell.dataset.col : null;
+        if (col === hot) return;
+        if (hot !== null) for (const c of table.querySelectorAll(`[data-col="${hot}"]`)) c.classList.remove("hot");
+        hot = col;
+        if (col !== null) for (const c of table.querySelectorAll(`[data-col="${col}"]`)) c.classList.add("hot");
+      });
+      table.addEventListener("mouseleave", () => { if (hot !== null) for (const c of table.querySelectorAll(`[data-col="${hot}"]`)) c.classList.remove("hot"); hot = null; });
+      table.addEventListener("click", (ev) => {
+        const cell = ev.target.closest("td.iam-cell");
+        if (cell && cell.textContent) go({ view: "lines", focus: { kind: "act", name: cell.parentElement.querySelector(".iam-aname").textContent }, from: "matrix" });
+      });
+      return h("div",
+        h("div.iam-bar", h("span.iam-legend", h("b", "●"), " changes · ", h("b", "○"), " only reads · empty = untouched"),
+          h("span.muted.small", `${acts.length} steps × ${vars.length} variables. Click a step or a variable to see only its connections.`),
+          !big ? h("button.btn.sm", { onclick: () => go({ view: "lines", focus: null }) }, "Show as lines") : null),
+        h("div.iam-scroll", table));
+    }
+
+    function lineView(focus) {
+      let la = acts, lv = vars;
+      if (focus && focus.kind === "act") { la = [focus.name]; lv = vars.filter((v) => mods.get(focus.name).has(v) || rds.get(focus.name).has(v)); }
+      if (focus && focus.kind === "var") { lv = [focus.name]; la = acts.filter((a) => mods.get(a).has(focus.name) || rds.get(a).has(focus.name)); }
+      const rowH = 34, pad = 14;
+      const leftW = Math.max(120, Math.min(260, Math.max(0, ...la.map((a) => a.length)) * 8 + 28));
+      const rightW = Math.max(100, Math.min(240, Math.max(0, ...lv.map((v) => v.length)) * 8 + 28));
+      const gapW = 260;
+      const W = leftW + gapW + rightW + pad * 2;
+      const H = Math.max(1, la.length, lv.length) * rowH + pad * 2;
+      const ay = (i) => pad + (H - pad * 2 - la.length * rowH) / 2 + i * rowH + rowH / 2;
+      const vy = (i) => pad + (H - pad * 2 - lv.length * rowH) / 2 + i * rowH + rowH / 2;
+      const NS = "http://www.w3.org/2000/svg";
+      const s = (tag, attrs, ...kids) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v); kids.forEach((k) => k && e.append(k)); return e; };
+      const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, class: "ia-svg", role: "img", "aria-label": "Which steps change which variables" });
+      svg.style.maxWidth = `${Math.round(W * 1.1)}px`;
+      const edges = [];
+      la.forEach((a, i) => {
+        for (const [v, kind] of [...[...mods.get(a)].map((v) => [v, "w"]), ...[...rds.get(a)].map((v) => [v, "r"])]) {
+          const j = lv.indexOf(v);
+          if (j < 0) continue;
+          const x1 = pad + leftW, y1 = ay(i), x2 = pad + leftW + gapW, y2 = vy(j);
+          const p = s("path", { d: `M${x1},${y1} C${x1 + gapW / 2},${y1} ${x2 - gapW / 2},${y2} ${x2},${y2}`, class: `ia-edge ${kind === "w" ? "write" : "read"}` });
+          p.dataset.a = a;
+          p.dataset.v = v;
+          edges.push(p);
+          svg.append(p);
+        }
+      });
+      const nodes = [];
+      const node = (x, y, w, label, kind, name) => {
+        const g = s("g", { class: `ia-node ${kind}`, tabindex: "0", role: "button", "aria-label": `${kind === "act" ? "Step" : "Variable"} ${name}` });
+        g.append(s("rect", { x, y: y - 13, width: w, height: 26, rx: 13 }), s("text", { x: x + w / 2, y: y + 4, "text-anchor": "middle" }, document.createTextNode(label)));
+        g.dataset.kind = kind;
+        g.dataset.name = name;
+        // focused view: clicking another item re-focuses on it; full view: toggle highlight
+        const pick = () => {
+          if (focus) { if (!(focus.kind === kind && focus.name === name)) go({ view: "lines", focus: { kind, name }, from: mode.from }); return; }
+          highlight = highlight && highlight.kind === kind && highlight.name === name ? null : { kind, name };
+          applyIa();
+        };
+        g.addEventListener("click", pick);
+        g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); } });
+        nodes.push(g);
+        svg.append(g);
+      };
+      la.forEach((a, i) => node(pad, ay(i), leftW, cut(a, 30), "act", a));
+      lv.forEach((v, i) => node(pad + leftW + gapW, vy(i), rightW, cut(v, 28), "var", v));
+      const caption = h("div.ia-caption", "Click a step or a variable.");
+      function applyIa() {
+        const hl = highlight;
+        const linked = new Set();
+        for (const e of edges) {
+          const on = hl && ((hl.kind === "act" && e.dataset.a === hl.name) || (hl.kind === "var" && e.dataset.v === hl.name));
+          e.classList.toggle("on", !!on);
+          e.classList.toggle("dim", !!hl && !on);
+          if (on) { linked.add("act:" + e.dataset.a); linked.add("var:" + e.dataset.v); }
+        }
+        for (const n of nodes) {
+          const id = `${n.dataset.kind}:${n.dataset.name}`;
+          n.classList.toggle("sel", !!hl && hl.kind === n.dataset.kind && hl.name === n.dataset.name);
+          n.classList.toggle("dim", !!hl && !linked.has(id) && !(hl.kind === n.dataset.kind && hl.name === n.dataset.name));
+        }
+        clear(caption);
+        if (!hl) caption.append("Click a step or a variable.");
+        else if (hl.kind === "act") {
+          const m = [...mods.get(hl.name)].sort(), r = [...rds.get(hl.name)].sort();
+          append(caption, [refChip("action", hl.name, ctx), m.length ? [" can change ", ...joinChips(m.map((v) => refChip("var", v, ctx)))] : " changes nothing", r.length ? [" and looks at ", ...joinChips(r.map((v) => refChip("var", v, ctx)))] : "", "."]);
+        } else {
+          const w = acts.filter((a) => mods.get(a).has(hl.name));
+          const r = acts.filter((a) => rds.get(a).has(hl.name));
+          append(caption, [refChip("var", hl.name, ctx), w.length ? [" is changed by ", ...joinChips(w.map((a) => refChip("action", a, ctx)))] : " is never changed", r.length ? [" and read by ", ...joinChips(r.map((a) => refChip("action", a, ctx)))] : "", "."]);
+        }
+      }
+      setTimeout(applyIa);
+      const bar = h("div.iam-bar",
+        h("span.iam-legend", h("span.iam-line.w"), " changes · ", h("span.iam-line.r"), " only reads"),
+        focus ? h("span.small", `Only the connections of ${focus.kind === "act" ? "step" : "variable"} `, h("code", focus.name), ".") : null,
+        focus && (big || mode.from === "matrix") ? h("button.btn.sm", { onclick: () => go({ view: "matrix" }) }, "← Back to the overview") : null,
+        focus && !big && mode.from !== "matrix" ? h("button.btn.sm", { onclick: () => go({ view: "lines", focus: null }) }, "← Back to all lines") : null,
+        !focus && !big ? h("button.btn.sm", { onclick: () => go({ view: "matrix" }) }, "Show as table") : null);
+      return h("div", bar, h("div.ia-scroll", svg), caption);
+    }
+
+    function render() {
+      clear(root);
+      root.append(mode.view === "matrix" ? matrixView() : lineView(mode.focus));
+    }
+    render();
+    return root;
   }
 
   function stateMachineBlock(sm) {
@@ -913,16 +1186,28 @@ export function createReview(app, panel) {
     return { sev: "warning", text: "Not fully checked (the model checker did not finish)" };
   }
 
+  /** On the model page a rule's status sums up every setup (from the guarantees report). */
+  function modelRuleStatus(name) {
+    const g = G && !G.error ? (G.guarantees || []).find((x) => x.name === name) : null;
+    if (!g) return { sev: null, text: G ? "Not listed by any setup" : "…" };
+    const SEV = { broken: "error", proved: "ok", checked: "ok", partial: "warning", unchecked: null };
+    const TXT = { broken: "Broken in a setup", proved: "Proved for every size", checked: "Held in every state of its setups", partial: "Only partly checked", unchecked: "Not checked yet" };
+    return { sev: SEV[g.strength] ?? null, text: TXT[g.strength] || g.strength };
+  }
+
   function rulesSection() {
-    const invs = S.invariant_names || Object.keys(S.invariants || {});
-    const props = S.property_names || [];
+    const invs = ruleNames().length ? ruleNames() : Object.keys(S.invariants || {});
+    const props = propNames();
     const cards = invs.map((n) => ruleCard(n));
     const body = [];
     if (!invs.length) body.push(h("div.banner.warn", h("span.banner-icon", "!"), h("div", h("div.banner-title", "This model checks no rules"), h("div", "Nothing is checked about the states the system can reach, so the model checker can only find crashes and deadlocks."))));
-    body.push(h("div.rule-list", cards));
+    const invList = h("div.rule-list", cards);
+    body.push(invList);
+    if (app.notes && S && !S.induced) app.notes.groupReviewed(invList);
     if (props.length) {
-      body.push(h("h3", "Things that must eventually happen"), h("p.rv-hint", "Checked over whole runs of the system, not single states."),
-        h("div.rule-list", props.map((p) => ruleCard(p, true))));
+      const propList = h("div.rule-list", props.map((p) => ruleCard(p, true)));
+      body.push(h("h3", "Things that must eventually happen"), h("p.rv-hint", "Checked over whole runs of the system, not single states."), propList);
+      if (app.notes && S && !S.induced) app.notes.groupReviewed(propList);
       const fb = pv().fairnessBlock(ir(), S.definitions);
       if (fb) body.push(fb);
     }
@@ -939,6 +1224,7 @@ export function createReview(app, panel) {
         : t.status === "property_violated" && (!t.violated || t.violated === name) ? { sev: "error", text: "Broken — see “What went wrong”" }
           : t.status === "ok" ? { sev: "ok", text: "Holds" } : { sev: "info", text: "Not reached before the check stopped" };
     } else st = invStatus(name);
+    if (modelView()) st = modelRuleStatus(name);
     const vac = report() && (report().vacuity || []).find((v) => v.invariant === name);
     const breakers = temporal ? [] : couldBreak(name);
     const gk = typeof G !== "undefined" && G && (G.guarantees || []).find((g) => g.name === name);
@@ -960,6 +1246,7 @@ export function createReview(app, panel) {
       vac ? vacuityLine(vac) : null,
       defSourceToggle(name),
     );
+    if (app.notes && S && !S.induced) app.notes.decorate(card, "rule", name, { tools: card.querySelector(".g-title-row") });
     card.addEventListener("mouseenter", () => ruleHover(name, true));
     card.addEventListener("mouseleave", () => ruleHover(name, false));
     return card;
@@ -1008,9 +1295,104 @@ export function createReview(app, panel) {
 
   // What went wrong ----------------------------------------------------------------------
 
+  // "Broken right at the start": TLC printed no trace (e.g. "violated by the initial state").
+  let startCache = null; // {key, state, states, idx, error, abs: Map(idx -> {state, values, error})}
+
+  const brokenAtStart = (t) => !!t && ["invariant_violated", "property_violated"].includes(t.status) && !(t.trace && t.trace.length);
+
+  function claimRefinement(name) {
+    const refs = refinementsNow();
+    return refs.find((r) => (r.claim_definitions || []).includes(name)) || (refs.length === 1 && !name ? refs[0] : null);
+  }
+
+  async function loadStartStates() {
+    const k = key();
+    if (startCache && startCache.key === k) return;
+    startCache = { key: k, state: "loading", states: [], idx: 0, abs: new Map() };
+    try {
+      const d = await post("/api/explore/init", app.specParams());
+      if (!startCache || startCache.key !== k) return;
+      startCache.states = d.states || [];
+      startCache.truncated = !!d.truncated;
+      startCache.state = "done";
+    } catch (e) {
+      if (!startCache || startCache.key !== k) return;
+      startCache.state = "error";
+      startCache.error = e.message;
+    }
+    renderSection("wrong");
+  }
+
+  async function loadAbstractStart(ref, idx) {
+    const st = startCache && startCache.states[idx];
+    if (!st || startCache.abs.has(idx)) return;
+    const k = startCache.key;
+    startCache.abs.set(idx, { state: "loading" });
+    try {
+      const d = await post("/api/abstract_trace", { ...app.specParams(), abstract: ref.abstract_module, trace: [{ index: 1, action: null, values: st.values }, { index: 2, action: null, values: st.values }] }); // (a one-state trace is rejected by abstract_trace)
+      if (!startCache || startCache.key !== k) return;
+      startCache.abs.set(idx, { state: "done", values: (d.states && d.states[0] && d.states[0].values) || {} });
+    } catch (e) {
+      if (!startCache || startCache.key !== k) return;
+      startCache.abs.set(idx, { state: "error", error: e.message });
+    }
+    renderSection("wrong");
+  }
+
+  function startSection(t) {
+    const name = t.violated;
+    const ref = claimRefinement(name);
+    const body = [];
+    body.push(h("p.rv-lead", name ? ["The rule ", refChip("def", name, ctx), " is broken right at the start, before any step happens."] : "A rule is broken right at the start, before any step happens."));
+    if (t.summary) body.push(h("p.small.muted", "Model checker: ", t.summary));
+    if (!startCache || startCache.key !== key()) loadStartStates();
+    const sc = startCache && startCache.key === key() ? startCache : null;
+    if (!sc || sc.state === "loading") body.push(h("div.loading-overlay", h("span.spinner"), "Loading the starting state…"));
+    else if (sc.state === "error") body.push(h("p.warn-text.small", `The starting state could not be computed: ${sc.error}`));
+    else if (!sc.states.length) body.push(h("p.muted", "The model has no starting state."));
+    else {
+      const n = sc.states.length;
+      const head = h("div.row", h("h3", n === 1 ? "The starting state" : `The starting states (${n}${sc.truncated ? "+" : ""})`));
+      if (n > 1) {
+        const sel = h("select", { "aria-label": "Starting state" }, sc.states.map((_, i) => h("option", { value: String(i), selected: i === sc.idx }, `Starting state ${i + 1} of ${n}`)));
+        sel.addEventListener("change", () => { sc.idx = Number(sel.value); renderSection("wrong"); });
+        head.append(h("span.grow"), sel);
+      }
+      body.push(head, renderVarTable(sc.states[sc.idx].values || {}, { order: varNames() }));
+      if (ref) {
+        const a = sc.abs.get(sc.idx);
+        if (!a) loadAbstractStart(ref, sc.idx);
+        body.push(h("h3", `What the simple spec ${ref.abstract_module} sees in this state`));
+        if (!a || a.state === "loading") body.push(h("div.loading-overlay", h("span.spinner"), "Computing the simple spec's view…"));
+        else if (a.state === "error") {
+          const ms = mappingSummary(ref);
+          if (ms && ms.bad && /model value|non-function|cannot be|not in the domain/i.test(a.error)) {
+            body.push(h("p.warn-text", `The simple spec cannot even evaluate this state: ${ms.text.replace(/ \(placeholder.*$/, "")}, a placeholder that is not a value of the kind ${ref.abstract_module} expects. That alone breaks the claim — see “Simple spec ↔ this model”.`),
+              h("p.small.muted", `Model checker: ${a.error.replace(/^TLCError: /, "")}`));
+          } else body.push(h("p.warn-text.small", `Could not compute the simple spec's view: ${a.error}`));
+        }
+        else {
+          const tb = h("tbody", Object.keys(a.values).sort().map((v) => h("tr", h("td.var", h("span.vname", v)), h("td", renderValue(a.values[v])))));
+          body.push(h("table.vtable", h("thead", h("tr", h("th", "Simple-spec variable"), h("th", "Value"))), tb));
+          const ms = mappingSummary(ref);
+          if (ms && ms.bad) body.push(h("p.small.warn-text", "Every value comes from a fixed placeholder in the mapping, so the simple spec's starting condition cannot hold — see “Simple spec ↔ this model”."));
+        }
+      }
+    }
+    return section("wrong", "What went wrong", null, ...body);
+  }
+
+  /** Whether "Show what went wrong" has somewhere to land for this setup's current result. */
+  function canShowWrong() {
+    const t = report() && report().tlc;
+    if (!t || t.status === "ok") return false;
+    return !!(t.trace && t.trace.length) || brokenAtStart(t);
+  }
+
   function wrongSection() {
     const rep = report();
     const t = rep && rep.tlc;
+    if (t && brokenAtStart(t)) return startSection(t);
     if (!t || !(t.trace && t.trace.length) || t.status === "ok") return null;
     const body = [];
     const what = t.status === "invariant_violated" ? ["The rule ", refChip("def", t.violated || "?", ctx), " is broken: the model checker found a short sequence of steps that ends in a state where it is false."]
@@ -1376,6 +1758,7 @@ export function createReview(app, panel) {
       fillActionCard(a, el);
       grid.append(el);
     }
+    if (app.notes && S && !S.induced) app.notes.groupReviewed(grid);
     const never = acts.filter((a) => coverage(a) === 0).length;
     return section("happen", "What can happen", `${acts.length} kind${acts.length === 1 ? "" : "s"} of step. Each step is allowed only when its conditions hold.${never ? ` ${never} of them never happen in this model.` : ""}`, grid);
   }
@@ -1437,6 +1820,7 @@ export function createReview(app, panel) {
         h("button.btn.sm", { onclick: () => witness(name), disabled: !app.cfg || (w && w.state === "running"), title: "Ask the model checker for the shortest run that ends with this step" }, w && w.result ? "↻ Show another example" : "▶ Show me an example"),
         defSourceToggle(name)),
     ].filter(Boolean));
+    if (app.notes && S && !S.induced) app.notes.decorate(el, "step", name, { tools: el.querySelector(".g-title-row") });
     if (cov === 0) {
       el.classList.add("never");
       el.append(modelHint("this step"));
@@ -1462,9 +1846,9 @@ export function createReview(app, panel) {
   function gapsSection() {
     const items = [];
     const model = ir() && ir().model;
-    const checked = new Set([...(S.invariant_names || []), ...(S.property_names || [])]);
+    const checked = new Set([...ruleNames(), ...propNames()]);
     const uncheckedInv = [];
-    if (ir()) for (const m of Object.values(ir().modules)) for (const d of m.definitions || []) if ((d.roles || []).some((r) => r === "invariant" || r === "type_invariant") && !checked.has(d.name)) uncheckedInv.push(d.name);
+    if (ir()) for (const m of ownModules()) for (const d of m.definitions || []) if ((d.roles || []).some((r) => r === "invariant" || r === "type_invariant") && !checked.has(d.name)) uncheckedInv.push(d.name);
     if (uncheckedInv.length) items.push(h("li", sevChip("warning", "Not checked"), " These look like rules but this model does not check them: ", uncheckedInv.map((n) => refChip("def", n, ctx))));
     const never = actionNames().filter((a) => coverage(a) === 0);
     if (never.length) items.push(h("li", sevChip("warning", "Never happens"), " These steps never happen in this setup, so nothing about them is tested: ", joinChips(never.map((a) => refChip("action", a, ctx))), modelHint("these steps")));
@@ -1480,7 +1864,10 @@ export function createReview(app, panel) {
 
   let _pv = null;
   function pv() {
-    if (!_pv) _pv = createProofViews({ ctx, sevChip, storyTimeline, sections, section, domId, getStatic: () => S, actionNames, actionBody, stepLink });
+    if (!_pv) _pv = createProofViews({
+      ctx, sevChip, storyTimeline, sections, section, domId, getStatic: () => S, actionNames, actionBody, stepLink,
+      decorateTheorem: (card, name, path) => { if (app.notes && S && !S.induced) app.notes.decorate(card, "proof", name, { path, tools: card.querySelector(".rule-head") }); },
+    });
     return _pv;
   }
 
@@ -1566,43 +1953,37 @@ export function createReview(app, panel) {
     if (S.ok === false) {
       root.append(h("div.banner.err", h("span.banner-icon", "✖"), h("div", h("div.banner-title", "The spec has errors and cannot be fully understood"), h("div", "Open “Source” under Technical to see them."))));
     }
-    root.append(guaranteesSection());
+    if (!modelView()) { renderSetupPage(); return; }
+    if (app.notes && S && !S.induced) root.append(app.notes.progress(() => (S ? { rules: [...ruleNames(), ...propNames()], steps: actionNames() } : {})));
     const setupsEl = setupsSection();
     if (setupsEl) root.append(setupsEl);
+    root.append(guaranteesSection());
     if (S.errors && Object.keys(S.errors).length) {
       root.append(h("details.rv-errors", h("summary", `Some parts of the review are unavailable (${Object.keys(S.errors).join(", ")})`), h("pre.log", Object.entries(S.errors).map(([k, v]) => `${k}: ${v}`).join("\n"))));
     }
-    verdict();
-    root.append(verdictBox);
     if (S.induced) {
       const inf = app.inducedInfo && app.inducedInfo.path === app.spec ? app.inducedInfo : null;
       root.append(h("div.banner.info.induced-banner", h("span.banner-icon", "i"), h("div.grow",
         h("div.banner-title", "You are reviewing the simple spec"),
         h("div", inf ? `This is ${inf.abstract_module}, checked with the constants of ${inf.impl.path} · ${basename(inf.impl.cfg)}. It is a generated, read-only model kept outside your folder.` : "This is a generated, read-only model kept outside your folder."),
-        inf ? h("button.btn.sm", { style: { marginTop: "6px" }, onclick: () => { app.selectSpec(inf.impl.path, inf.impl.cfg); } }, `← Back to ${stem(inf.impl.path)}`) : null)));
+        inf ? h("button.btn.sm", { style: { marginTop: "6px" }, onclick: () => { app.openModel(inf.impl.path); } }, `← Back to ${stem(inf.impl.path)}`) : null)));
     }
     const refsNow = refinementsNow();
     if (refsNow.length) {
-      root.append(refinementPanel(refsNow, { report: report(), cfg: app.cfg, propertyNames: S.property_names || [] },
+      root.append(refinementPanel(refsNow, { report: report(), cfg: app.cfg, propertyNames: propNames() },
         { onReviewAbstract: () => openAbstract(), onCompare: () => { const el = sections.refine || document.getElementById("rv-sec-refine"); if (el) scrollToEl(el); } }, sevChip));
     }
     root.append(heroSection());
-    root.append(pv().trustPanel(report(), !!(run && run.state === "running"), trustExtra()));
+    root.append(pv().trustPanel(report(), false, trustExtra()));
     const nav = h("nav.rv-nav", { "aria-label": "Review sections" });
     root.append(nav);
-    const rep = report();
-    const secs = [wrongSection(), watchSection(), refineSection(), describeSection(), rulesSection(), proofsSectionEl(), pv().mutationsSection(rep && rep.mutations), happenSection(), gapsSection()].filter(Boolean);
+    const secs = [watchSection(), refineSection(), describeSection(), rulesSection(), proofsSectionEl(), happenSection(), gapsSection()].filter(Boolean);
     for (const s of secs) {
       root.append(s);
       const hd = s.querySelector("h2");
-      nav.append(h("button.rv-nav-link", { class: s.id === "rv-sec-wrong" ? "bad" : "", onclick: () => scrollToEl(s) }, hd.textContent));
+      nav.append(h("button.rv-nav-link", { onclick: () => scrollToEl(s) }, hd.textContent));
     }
-    if (app.pendingSection && sections[app.pendingSection]) {
-      // Re-applied by every render for a moment: data for a newly selected model arrives in several renders.
-      const target = sections[app.pendingSection];
-      requestAnimationFrame(() => target.scrollIntoView({ block: "start" }));
-      if (!app.pendingTimer) app.pendingTimer = setTimeout(() => { app.pendingSection = null; app.pendingTimer = null; }, 2000);
-    }
+    applyPending();
     root.append(h("footer.rv-foot", "Everything on this page is derived mechanically from the TLA+ and the model checker — nothing is guessed. Hover any sentence to see the exact TLA+ it describes. ",
       h("button.linklike", { onclick: () => app.setTab("overview") }, "Technical documentation →")));
   }
@@ -1630,6 +2011,9 @@ export function createReview(app, panel) {
   }
 
   app.on("spec", onSpec);
+  app.on("view", () => { run = runs.get(key()) || null; render(); });
+  // The spec changed on disk: reload quietly, keeping runs, marks, scroll.
+  app.on("disk-change", () => { if (app.spec) { loadStatic({ quiet: true }); loadSetups(); } });
   app.on("theme", () => { if (!panel.hidden) render(); });
   app.on("notation", () => render());
   app.on("analysis", () => {
@@ -1637,13 +2021,14 @@ export function createReview(app, panel) {
     if (a && !a.loading && S) render();
   });
   // Saving a file changes the spec: refresh the static review.
-  app.on("saved", debounce(() => { if (app.spec) { lastKey = null; onSpec(); } }, 300));
+  app.on("saved", debounce(() => { if (app.spec) { loadStatic({ quiet: true }); loadSetups(); } }, 300));
 
   render();
   return {
     onShow() {},
     run: startRun,
     reloadModels: loadModels,
+    get busy() { return !!(run && run.state === "running"); },
     scrollTo(id) {
       if (sections[id]) { app.pendingSection = null; scrollToEl(sections[id]); }
     },

@@ -74,7 +74,10 @@ def _other_cfg_mentions(spec: SpecIR, defined: set[str], constants: set[str]) ->
         named = [cfg.init, cfg.next, cfg.specification] + cfg.invariants + cfg.properties + cfg.constraints
         if any(n and n not in defined for n in named):
             continue
-        if any(c not in constants for c in list(cfg.constants) + list(cfg.overrides)):
+        # `=` assigns declared constants; `<-` may also replace a definition (e.g. a finite stand-in for TLC).
+        if any(c not in constants for c in cfg.constants):
+            continue
+        if any(c not in constants and c not in defined for c in cfg.overrides):
             continue
         for n in cfg.invariants + cfg.properties:
             out.setdefault(n, [])
@@ -618,6 +621,9 @@ def static_findings(spec: SpecIR, *, proofs: list | None = None, proof_specs: di
             evidence={"template": template, "unknown": unknown},
         ))
 
+    # ---- comments that may title a group of definitions ---------------------------------------
+    f += _group_comment_findings(spec)
+
     # ---- uncertain analysis ------------------------------------------------------------
     unc = sorted({d.name for d in defs if d.uncertain})
     if unc:
@@ -662,3 +668,66 @@ def static_findings(spec: SpecIR, *, proofs: list | None = None, proof_specs: di
 
 def _sorted(f: list[Finding]) -> list[Finding]:
     return sorted(f, key=lambda x: (_SEVERITY_ORDER.get(x.severity, 9), x.category, x.id))
+
+
+def _group_comment_findings(spec: SpecIR) -> list[Finding]:
+    """A doc comment ending with ":", or followed by 2+ more definitions with no blank line or
+    comment between them, may describe all of them but is attached to the first one only.
+    Not reported in densely written modules where the comment itself directly follows code
+    (there, adjacency says nothing about grouping)."""
+    from .english import _visible_modules
+
+    out = []
+    visible = _visible_modules(spec)
+    for m in spec.modules.values():
+        if m.name not in visible:
+            continue
+        try:
+            with open(m.path or "", encoding="utf-8") as fh:
+                lines = fh.read().split("\n")
+        except OSError:
+            continue
+
+        def after_gap(line: int) -> bool:
+            """The comment block above ``line`` starts after a blank line (or the module header)."""
+            j = line - 2  # 0-based index of the line above
+            while j >= 0 and lines[j].strip().startswith(("\\*", "(*", "*")):
+                j -= 1
+            return j < 0 or not lines[j].strip() or lines[j].strip().startswith("----")
+
+        ds = sorted(m.definitions, key=lambda d: (d.loc.line, d.loc.col))
+        for i, d in enumerate(ds):
+            if not d.doc:
+                continue
+            follow = []
+            prev = d
+            for nxt in ds[i + 1:]:
+                if nxt.doc is not None or nxt.loc.line != prev.loc.end_line + 1:
+                    break
+                follow.append(nxt.name)
+                prev = nxt
+            colon = d.doc.rstrip().endswith(":")
+            if len(follow) < 2 and not colon or not after_gap(d.loc.line):
+                continue
+            text = " ".join(d.doc.split())
+            m = re.match(r"(.+?[.!?:])(\s|$)", text)
+            first = m.group(1) if m else text
+            if len(first) > 120:
+                first = first[:119].rstrip() + "…"
+            if follow:
+                why = ("but " + ", ".join("{{def:%s}}" % n for n in follow)
+                       + (" follows" if len(follow) == 1 else " follow") + " it directly")
+            else:
+                why = "but it ends with a colon"
+            out.append(Finding(
+                id=f"group-comment:{d.name}",
+                severity="info",
+                category="analysis",
+                title=f"comment above {d.name} may describe several definitions",
+                detail=f"The comment \u201c{first}\u201d is shown as the description of {{{{def:{d.name}}}}} only, "
+                f"{why}. If it describes a group, put a blank line after it: tlaviz then shows it as a section "
+                "heading instead of as the description of one definition.",
+                subjects=[d.name] + follow,
+                evidence={"comment": d.doc, "following": follow},
+            ))
+    return out

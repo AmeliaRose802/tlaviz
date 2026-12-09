@@ -68,6 +68,11 @@ export function guaranteesHero(G, opts) { // opts.onCheckSetups(cfgs) runs the m
         hd.title,
         hd.author,
         hd.checks,
+        (() => {
+          const ms = opts.mappingFor ? opts.mappingFor(g) : null;
+          return ms ? h("div.g-mapping", { class: ms.bad ? "bad" : "" }, "Mapping: ", ms.text, " ",
+            h("button.linklike.small", { type: "button", onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); ms.onClick(); } }, "see the mapping ↓")) : null;
+        })(),
         h("div.g-meta", h("span.g-evidence-line", g.headline.replace(/\bmodels?\b/g, (m) => (m === "model" ? "setup" : "setups")))))));
     if ((g.weaknesses || []).length) {
       det.append(h("ul.g-weak", g.weaknesses.map((w) => h("li", h("span.g-weak-icon", "!"), renderInlineMarkup(w.text, ctx)))));
@@ -95,7 +100,9 @@ export function guaranteesHero(G, opts) { // opts.onCheckSetups(cfgs) runs the m
         h("span.g-ev-icon", EVIDENCE_ICON[e.kind] || "•"),
         h("div",
           h("div", h("strong", e.kind === "proof" ? `Proof ${e.source}` : `Setup ${labelOf(e.source)}`), e.detail ? ` — ${setupWords(e.detail)}` : ""),
-          (e.scope || []).length ? h("div.small.muted", "Setup: ", e.scope.map((p, i) => [i ? "; " : "", renderInlineMarkup(p.text, ctx)])) : null,
+          e.sizes ? h("div.small.muted", "Sizes: ", h("span.mono", e.sizes)) : null,
+          (e.scope || []).length ? h("details.g-scope", h("summary.small.muted", `All ${e.scope.length} setting${e.scope.length === 1 ? "" : "s"} of this setup`),
+            h("ul.small", e.scope.map((p) => h("li", renderInlineMarkup(p.text, ctx))))) : null,
           e.via ? h("div.small.muted", e.via) : null,
           jumpFor(e))))));
     }
@@ -110,6 +117,7 @@ export function guaranteesHero(G, opts) { // opts.onCheckSetups(cfgs) runs the m
 
   function jumpFor(e) {
     if (!onJump) return null;
+    if (opts.canJump && !opts.canJump(e.kind, e)) return null;
     if (e.kind === "proof") return h("button.linklike.small", { onclick: () => onJump("proof", e.source) }, "Show the proof ↓");
     if (e.kind === "violation") return h("button.linklike.small", { onclick: () => onJump("violation", e.source) }, "Show what went wrong ↓");
     return null;

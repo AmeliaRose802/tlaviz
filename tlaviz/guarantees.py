@@ -147,6 +147,20 @@ def _proved_facts(proofs: list[ProofReport], checked_specs: set[str]) -> list[tu
 # --------------------------------------------------------------------------
 
 
+def setup_sizes(model) -> str:
+    """One line with the sizes of a setup: constants assigned a set ("Groups g1, g2") or a number ("MaxSeq 4").
+    Single model values (NoValue = noValue), strings and `<-` replacements are left out."""
+    parts = []
+    for name, value in model.constants.items():
+        v = " ".join(value.split())
+        if v.startswith("{") and v.endswith("}"):
+            inner = v[1:-1].strip()
+            parts.append(f"{name} {inner}" if inner else f"{name} (none)")
+        elif re.fullmatch(r"-?\d+", v):
+            parts.append(f"{name} {v}")
+    return " · ".join(parts)
+
+
 def guarantees(spec: SpecIR, reports: dict, *, proofs: list[ProofReport] | None = None) -> GuaranteeReport:
     """Aggregate model-check and proof results into per-rule guarantees (see module docstring)."""
     from .refinement import refinements
@@ -224,9 +238,11 @@ def guarantees(spec: SpecIR, reports: dict, *, proofs: list[ProofReport] | None 
 
     # ---- per-rule evidence ------------------------------------------------------------------
     scopes: dict[str, list] = {}
+    sizes: dict[str, str] = {}
     for c in models:
         if cfgs[c] is not None:
             scopes[c] = model_scope(dataclasses.replace(spec, model=cfgs[c]))
+            sizes[c] = setup_sizes(cfgs[c])
     result = GuaranteeReport(models=models)
     for name in sorted(kinds):
         kind = kinds[name]
@@ -259,16 +275,23 @@ def guarantees(spec: SpecIR, reports: dict, *, proofs: list[ProofReport] | None 
             if tlc.status in _VIOLATED and tlc.violated == name:
                 row[c] = STRENGTH_BROKEN
                 broken.append(c)
-                steps = len([s for s in tlc.trace if getattr(s, "kind", "state") == "state"])
-                g.evidence.append(Evidence("violation", c, f"violated: a behavior of {steps} states breaks it",
-                                           states=states, scope=scopes.get(c, [])))
+                n = len([s for s in tlc.trace if getattr(s, "kind", "state") == "state"])
+                if n == 0 and "initial state" in (tlc.summary or ""):
+                    detail = "broken right at the start: the very first state already breaks it"
+                elif n <= 1:
+                    detail = "broken right at the start: the very first state already breaks it" if n == 1 else \
+                        "broken (the model checker printed no example run)"
+                else:
+                    detail = f"broken after {n - 1} step{'s' if n - 1 != 1 else ''} from the start"
+                g.evidence.append(Evidence("violation", c, detail, states=states, scope=scopes.get(c, []),
+                                           sizes=sizes.get(c, "")))
                 continue
             if tlc.status == "ok":
                 row[c] = STRENGTH_CHECKED
                 complete.append((c, states or 0))
                 g.evidence.append(Evidence("model_check", c, f"true in all {states:,} reachable states"
                                            if states is not None else "true in every reachable state",
-                                           states=states, scope=scopes.get(c, [])))
+                                           states=states, scope=scopes.get(c, []), sizes=sizes.get(c, "")))
                 continue
             row[c] = STRENGTH_PARTIAL
             partial = True
@@ -280,7 +303,7 @@ def guarantees(spec: SpecIR, reports: dict, *, proofs: list[ProofReport] | None 
             g.evidence.append(Evidence("partial_check", c,
                                        f"no violation in the {states:,} states explored, but {why}"
                                        if states is not None else f"{why}; nothing is guaranteed",
-                                       states=states, scope=scopes.get(c, [])))
+                                       states=states, scope=scopes.get(c, []), sizes=sizes.get(c, "")))
         pev = proof_evidence(name, kind in ("property", "refinement"))
         g.evidence = pev + g.evidence
         if broken:

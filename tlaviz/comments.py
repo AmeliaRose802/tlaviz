@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .ir import SpecIR
-from .marks import fingerprint, item_sources
+from .marks import fingerprint, item_sources, setup_name
 
 ANCHOR_KINDS = ("rule", "step", "variable", "setup", "proof", "lines", "spec")
 REVIEWER = "reviewer"
@@ -73,6 +73,8 @@ def anchor_sources(spec_path: str, spec: SpecIR | None, anchor: dict) -> dict[st
     if kind == "lines":
         src = _line_source(spec_path, anchor["file"], int(anchor["start"]), int(anchor["end"]))
         return None if src is None else {f"{anchor['file']}:{anchor['start']}-{anchor['end']}": src}
+    if kind == "setup":
+        return item_sources(spec, kind, anchor["name"], base_dir=Path(spec_path).resolve().parent)  # type: ignore[arg-type]
     if spec is None:
         return None
     return item_sources(spec, kind, anchor["name"])
@@ -99,6 +101,8 @@ def add_thread(spec_path: str, spec: SpecIR | None, anchor: dict, text: str, *, 
         raise ValueError(f"unknown anchor kind: {kind}")
     if not text.strip():
         raise ValueError("empty comment")
+    if kind == "setup":
+        anchor = {**anchor, "name": setup_name(spec_path, anchor["name"])}
     sources = anchor_sources(spec_path, spec, anchor)
     if sources is None:
         raise KeyError(f"cannot find {kind} {anchor.get('name') or anchor}")

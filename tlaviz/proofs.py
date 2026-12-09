@@ -58,18 +58,23 @@ def _strip_comments(text: str) -> str:
     return "".join(out)
 
 
-def _imports(code: str) -> set[str]:
-    """Modules named by EXTENDS / INSTANCE in (comment-free) source text."""
+def _extends(code: str) -> set[str]:
+    """Modules named by EXTENDS in (comment-free) source text."""
     out: set[str] = set()
     for m in re.finditer(r"\bEXTENDS\s+([A-Za-z0-9_]+(?:\s*,\s*[A-Za-z0-9_]+)*)", code):
         out |= {x.strip() for x in m.group(1).split(",")}
-    out |= set(re.findall(r"\bINSTANCE\s+([A-Za-z0-9_]+)", code))
     return out
+
+
+def _imports(code: str) -> set[str]:
+    """Modules named by EXTENDS / INSTANCE in (comment-free) source text."""
+    return _extends(code) | set(re.findall(r"\bINSTANCE\s+([A-Za-z0-9_]+)", code))
 
 
 def find_proof_modules(spec_path: str) -> list[str]:
     """``.tla`` files in the spec's folder that EXTEND/INSTANCE the spec (or a module
-    it extends) and state at least one THEOREM/LEMMA/PROPOSITION/COROLLARY.
+    it EXTENDS) and state at least one THEOREM/LEMMA/PROPOSITION/COROLLARY.  Modules the
+    spec merely INSTANCEs do not count: a proof about them is about another system.
 
     Lexical scan (fast, no SANY); the spec itself is included when it contains
     theorems.  Returns sorted absolute paths.
@@ -85,12 +90,13 @@ def find_proof_modules(spec_path: str) -> list[str]:
                     codes[name[:-4]] = _strip_comments(fh.read())
             except OSError:
                 continue
-    # modules the reviewed spec builds on (transitively, within the folder)
+    # Modules the reviewed spec IS (itself + what it EXTENDS, transitively, within the folder).  Modules it
+    # only INSTANCEs are other systems (e.g. the simpler spec it refines), so their proofs are not about it.
     family = {root}
     todo = [root]
     while todo:
         m = todo.pop()
-        for e in _imports(codes.get(m, "")):
+        for e in _extends(codes.get(m, "")):
             if e in codes and e not in family:
                 family.add(e)
                 todo.append(e)
@@ -328,7 +334,8 @@ class _ProofReader:
         p = tr.prose(body, True)
         return None, None, None, Prose(p.text, p.children, tla, loc, p.fallback)
 
-    def theorem(self, module: str, uid: int, kind: str, name: str | None, loc: Loc) -> TheoremSummary:
+    def theorem(self, module: str, uid: int, kind: str, name: str | None, loc: Loc,
+                doc: str | None = None) -> TheoremSummary:
         node = self.an.tree.node(uid)
         body = self.body_of(node)
         shape = s_name = p_name = None
@@ -339,7 +346,7 @@ class _ProofReader:
         ts = TheoremSummary(
             name=name, kind=kind, module=module, loc=loc, statement=statement,
             tla=self.an.text(loc), shape=shape, spec_name=s_name, invariant_name=p_name, proof=proof,
-            has_proof=proof is not None, omitted=_has_omitted(proof),
+            has_proof=proof is not None, omitted=_has_omitted(proof), doc=doc,
         )
         return ts
 
@@ -392,8 +399,11 @@ def analyze_proofs(spec: SpecIR) -> list[ProofReport]:
             else:
                 p = Prose(_code(a.source), fallback=True)
             label = ("Axiom" if word == "AXIOM" else "Assumption") + (f" {_code(a.name)}" if a.name else "")
+            kids = list(p.children)
+            if a.doc:
+                kids.append(Prose(f"Author's comment (unverified): {a.doc}", [], role="doc"))
             assumptions.append(Prose(f"{label}: {_lower(p.text)}" if not p.children else f"{label}:",
-                                     p.children, a.source, a.loc, p.fallback))
+                                     kids, a.source, a.loc, p.fallback))
             if word == "AXIOM":
                 axioms.append(a.name or a.source)
     reports = []
@@ -405,7 +415,7 @@ def analyze_proofs(spec: SpecIR) -> list[ProofReport]:
             uid = _theorem_uid(an, t.loc)
             if uid is None:
                 continue
-            rep.theorems.append(r.theorem(m.name, uid, t.kind, t.name, t.loc))
+            rep.theorems.append(r.theorem(m.name, uid, t.kind, t.name, t.loc, t.doc))
         inv: list[str] = []
         for t in rep.theorems:
             if t.shape == "inductive_step" and t.invariant_name and t.invariant_name not in inv:

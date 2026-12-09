@@ -519,11 +519,37 @@ def _default_cfg(spec_path: str) -> str:
     return str(Path(spec_path).with_suffix(".cfg"))
 
 
+def coverage_heap() -> str:
+    """Java heap for runs with ``-coverage``: TLC's coverage profiler keeps per-expression
+    cost records that can need several GB on large specs (a 1 GB heap ran out of memory on
+    a 6k-state model whose 1 GB plain run is fine).  Half the available RAM, at least 1 GB
+    and at most 8 GB; ``TLAVIZ_TLC_HEAP`` (e.g. ``4g``) overrides."""
+    env = os.environ.get("TLAVIZ_TLC_HEAP", "").strip()
+    if re.fullmatch(r"\d+[mMgG]", env):
+        return env.lower()
+    avail_mb = None
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail_mb = int(line.split()[1]) // 1024
+                    break
+    except (OSError, ValueError, IndexError):
+        avail_mb = None
+    if avail_mb is None:
+        try:
+            avail_mb = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
+        except (ValueError, OSError, AttributeError):
+            return "1g"
+    return f"{max(1024, min(8192, avail_mb // 2))}m"
+
+
 def _execute(
     args: list[str],
     *,
     workdir: str,
     jvm_args: list[str] | None = None,
+    heap: str = "1g",
     timeout: float | None = None,
     on_output: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -536,7 +562,7 @@ def _execute(
     """
     java_tmp = os.path.join(workdir, "java-tmp")
     os.makedirs(java_tmp, exist_ok=True)
-    cmd = java_cmd(main_class, args, jvm_args=[f"-Djava.io.tmpdir={java_tmp}", *(jvm_args or [])])
+    cmd = java_cmd(main_class, args, heap=heap, jvm_args=[f"-Djava.io.tmpdir={java_tmp}", *(jvm_args or [])])
     proc = subprocess.Popen(
         cmd,
         cwd=workdir,
@@ -647,7 +673,12 @@ def run_tlc(
         args.append(spec)
         try:
             output, code, interruption, cmd = _execute(
-                args, workdir=workdir, timeout=timeout, on_output=on_output, cancel_event=cancel_event
+                args,
+                workdir=workdir,
+                timeout=timeout,
+                on_output=on_output,
+                cancel_event=cancel_event,
+                heap=coverage_heap() if coverage or "-coverage" in (extra_args or []) else "1g",
             )
         except (ToolNotFound, OSError) as exc:
             return _tool_error(exc)
@@ -1270,6 +1301,7 @@ def _run_wrapper(
                 ],
                 cancel_event=cancel_event,
                 on_output=on_output,
+                heap=coverage_heap() if "-coverage" in (extra_args or []) else "1g",
             )
         except (ToolNotFound, OSError) as exc:
             raise TLCError(str(exc)) from exc

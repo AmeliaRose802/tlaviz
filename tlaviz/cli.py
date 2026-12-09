@@ -321,7 +321,9 @@ def model_cfgs(spec_path: str, spec) -> list[str]:
         refs = [x for x in (cfg.init, cfg.next, cfg.specification, cfg.symmetry, cfg.view, cfg.alias) if x]
         refs += cfg.invariants + cfg.properties + cfg.constraints + cfg.action_constraints
         refs += list(cfg.overrides.values())
-        if all(r in names for r in refs) and all(c in consts for c in list(cfg.constants) + list(cfg.overrides)):
+        # `<-` may replace a definition as well as a constant.
+        if (all(r in names for r in refs) and all(c in consts for c in cfg.constants)
+                and all(c in consts or c in names for c in cfg.overrides)):
             out.append(path)
     return out
 
@@ -334,7 +336,8 @@ def cmd_review(args: argparse.Namespace) -> int:
     spec = _analyze(spec_path, cfg)
     _report_diagnostics(spec)
     others: list[str] = []
-    if args.all_models:
+    # A model is reviewed across all its setups (every .cfg that fits it) unless --cfg picks one.
+    if args.all_models or args.cfg is None:
         others = [c for c in model_cfgs(spec_path, spec) if cfg is None or os.path.abspath(c) != os.path.abspath(cfg)]
         if cfg is None and others:
             cfg, others = others[0], others[1:]
@@ -354,7 +357,7 @@ def cmd_review(args: argparse.Namespace) -> int:
 
         try:
             report = review.run_review(spec_path, cfg, timeout=args.timeout, on_progress=progress)
-            if args.all_models:
+            if others:
                 all_reports = {os.path.basename(cfg): report} if cfg else {}
                 for other in others:
                     progress(f"Checking model {os.path.basename(other)}…")
@@ -364,7 +367,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             if _tool_error(exc):
                 raise _CliError(str(exc), EXIT_TOOL) from exc
             raise
-    elif args.all_models:
+    elif others:
         all_reports = {os.path.basename(c): None for c in ([cfg] if cfg else []) + others}
     tour, lifecycles = (None, None) if report is None else _design_extras(spec_path, cfg, report, args)
     _write_text(args.output, render_review.render_review_markdown(spec, report, reference_link=args.reference,
@@ -494,8 +497,9 @@ def build_parser() -> argparse.ArgumentParser:
     rv.add_argument("--static", action="store_true", help="do not run the model checker (fast; nothing is verified)")
     rv.add_argument("-o", "--output", metavar="OUT.md", help="output file (default: stdout)")
     rv.add_argument("--timeout", type=float, default=600, metavar="SECONDS", help="model-checking time limit (default 600)")
-    rv.add_argument("--all-models", action="store_true",
-                    help="check every .cfg next to the spec that fits it and combine them in the guarantees")
+    rv.add_argument("--all-models", "--all-setups", dest="all_models", action="store_true",
+                    help="also with --cfg: check every setup (.cfg next to the spec that fits it); "
+                         "this is the default when --cfg is not given")
     rv.add_argument("--reference", metavar="LINK", help="link to the full technical reference (e.g. Spec.md)")
     rv.add_argument("-q", "--quiet", action="store_true", help="no progress messages on stderr")
     rv.set_defaults(func=cmd_review)

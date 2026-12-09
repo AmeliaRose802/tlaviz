@@ -77,6 +77,10 @@ class Variable:
     name: str
     loc: Loc
     doc: str | None = None
+    # ``\* @tlaviz owner: <Name>`` in the variable's comment (or the comment above its
+    # VARIABLES declaration): who owns it in design pictures ("none" = shared state).
+    # Author-written, not verified.
+    owner_annotation: str | None = None
 
 
 @dataclass
@@ -104,6 +108,9 @@ class Definition:
     # Placeholders ``{name}`` / ``{name.field}`` name a parameter or a variable bound by an
     # \E around the action's call in Next; templates with other names are dropped.
     label_template: str | None = None
+    # ``\* @tlaviz actor: <Name>`` attached like ``doc``: who performs this action in design
+    # pictures ("none" = the environment).  Author-written, not verified.
+    actor_annotation: str | None = None
 
 
 ROLE_INIT = "init"
@@ -138,6 +145,7 @@ class Assumption:
     loc: Loc
     source: str
     name: str | None = None
+    doc: str | None = None  # comment directly above the ASSUME / AXIOM (same rules as Definition.doc)
 
 
 @dataclass
@@ -146,6 +154,7 @@ class Theorem:
     source: str
     name: str | None = None
     kind: str = "THEOREM"  # THEOREM | LEMMA | PROPOSITION | COROLLARY
+    doc: str | None = None  # comment directly above the statement (same rules as Definition.doc)
 
 
 @dataclass
@@ -248,6 +257,10 @@ class ModuleIR:
     theorems: list[Theorem] = field(default_factory=list)
     pluscal: PlusCalInfo | None = None
     is_standard: bool = False
+    # Section comments: a comment block separated by a blank line from the code below it
+    # titles a group, not a definition: (first line, text, names of the definitions that
+    # follow it, up to the next section comment or the next definition with its own comment).
+    sections: list[tuple[int, str, list[str]]] = field(default_factory=list)
 
 
 @dataclass

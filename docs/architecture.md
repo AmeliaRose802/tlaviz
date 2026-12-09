@@ -245,6 +245,14 @@ HTTP additions (owner: webui agent):
 | `POST /api/explain` | `{"path","cfg"?,"invariant","values"}` | `[ConjunctStatus]` (cached) |
 | `GET /api/models` | | `{"models": [{"spec", "cfg", "label", "description", "match"}], "specs_without_model": [path]}` — groups each `.cfg` with its spec: same name, else the spec (incl. its `EXTENDS` in the same folder) that declares every constant the cfg assigns and defines every name it references (text scan, used for the sidebar only). `label` is the cfg name minus the shared prefix; `description` is the cfg's first `\*` comment line. |
 
+| `GET /api/changes?path=&since=` | | `{"token", "changed"}` — fingerprint of the spec folder's .tla/.cfg files; the page polls it every 3 s and reloads quietly (or shows a Refresh banner while you type / a run is going). |
+| `GET /api/marks?path=&cfg=` | | `{"path", "marks": {"kind:name": {kind, name, state: reviewed\|stale\|gone, note, reviewed_at, changed?: [{name, before, after}]}}}` — `marks.mark_status`; stored in `$TLAVIZ_DATA_DIR` (default `~/.local/share/tlaviz/reviews`), never in the user's folder. Setup names are root-relative cfg paths. |
+| `PUT /api/marks` | `{"path","cfg"?,"kind": rule\|step\|variable\|setup\|proof,"name","reviewed": bool,"note"?}` | same as GET (404 unknown item, 400 bad kind) |
+| `GET /api/comments?path=&cfg=` | | `{"path", "threads": [thread + anchor_state same\|changed\|gone + changed + current_sources], "counts": {open, answered, resolved}}` — `comments.threads_with_state` (anchor sources/fingerprint stripped) |
+| `POST /api/comments` | `{"path","cfg"?,"anchor": {"kind": rule\|step\|variable\|setup\|proof,"name"} \| {"kind":"lines","file": root-rel path in the spec's folder,"start","end"} \| {"kind":"spec"},"text","setup"?}` | `{"thread"}` — writes `<spec dir>/.tlaviz/comments.json` (the only write into the user's folder; explicit user action) |
+| `POST /api/comments/<id>/reply` | `{"path","text"}` | `{"thread"}` (author "reviewer" → status open) |
+| `POST /api/comments/<id>/status` | `{"path","status": open\|resolved}` | `{"thread"}` |
+| `GET /api/comments/agent-instructions` | | `{"text"}` (= `tlaviz comments agent-instructions`) |
 | `POST /api/proof` | `{"path","cfg"?,"proof"?: rel path of one proof module,"fresh"?: bool}` | `{"job": id}` → job (`"kind": "proof"`, plain-English `"progress"`) result `{"proofs": [ProofReport + "rel_path"]}` from `tlaps.run_tlapm` on the static outline of `proofs.proofs_for` (`fresh` disables tlapm fingerprints) |
 
 `GET /api/models` also returns `"proofs": [{"spec","proof","label": "Proof: <Module>"}]` (via
@@ -332,7 +340,9 @@ invisible step). Counts/never-matched/never-changing are reported only when the 
 they are `None` with a note. `status` comes from the main run: "holds" only if the claim property was in the
 cfg, the run finished and no violation; "violated" with trace; "unchecked" otherwise. If the static analyzer
 found no claim definition, a PROPERTY mentioning `Inst!Spec` or both `Inst!Init` and `Inst!Next` is used (with a
-note). `abstract_trace` replays the trace exactly in one TLC run and prints the mapped values per state and the
+note). TLC runs with `-coverage` get a larger Java heap (half the available RAM, 1–8 GB; override with
+`TLAVIZ_TLC_HEAP`, e.g. `6g`) because TLC's coverage profiler can need GBs; running out of memory becomes a
+plain-English note, never a crash. `abstract_trace` replays the trace exactly in one TLC run and prints the mapped values per state and the
 abstract action(s) satisfied per step (None = invisible step). Findings (`<key>` = instance name):
 `refinement-violated:<key>` (error), `refinement-holds:<key>` (info), `refinement-unchecked:<key>` (info),
 `refinement-never-does:<key>:<action>` (warning), `refinement-frozen:<key>:<var>` (error, vacuous).
@@ -361,6 +371,7 @@ def guarantees(spec: SpecIR, reports: dict[str, ReviewReport | TLCResult | None]
     # reports: cfg path (relative) -> latest full review (preferred) or plain TLC result for that cfg, None = not run
 ```
 HTTP (webui): `POST /api/guarantees {"path"}` → GuaranteeReport from cached results of all cfgs of the spec;
+`/api/analyze` and `/api/review/static` never wait for a re-analysis after an edit: they answer with the previous result (`"stale": true`, plus the folder `"token"`) while the fresh one is computed in the background (`/api/analyze` with `"fresh": true` waits — used after saving in the editor). `/api/review/static` also lists `model_invariant_names` / `model_property_names` (rules of every setup, for the model review page); marks/comments reads report `analysis_stale`.
 `POST /api/check-all {"path", "cfgs"?, "timeout"?}` (job) runs every cfg of the spec (or only the listed
 `cfgs`) and refreshes the cache. As implemented, each guarantee also carries `rule_headline`
 (english.rule_headline) and `/api/review/static` returns `headlines: {rule: sentence}`; rule cards use the

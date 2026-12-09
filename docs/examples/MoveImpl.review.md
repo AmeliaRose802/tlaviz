@@ -16,7 +16,7 @@ Every rule the model states, grouped by how strongly it is established: 🟢 Pro
 
 #### 🟡 [`Refines`](#refines) · behaves like the simple spec — Partially checked — nothing guaranteed
 
-**What the formula actually checks:** `Abs!Spec`.
+**What the formula actually checks:** Every behavior of this model, seen through the mapping `Abs`, is a behavior that the simpler spec AtomicMove allows.
 
 <sub>Partially checked — the model checker did not finish</sub>
 
@@ -26,7 +26,7 @@ Every rule the model states, grouped by how strongly it is established: 🟢 Pro
 
 #### ⚪ [`VacuousClaim`](#refines) · behaves like the simple spec — Not checked
 
-**What the formula actually checks:** `Vacuous!Spec`.
+**What the formula actually checks:** Every behavior of this model, seen through the mapping `Vacuous`, is a behavior that the simpler spec AtomicMove allows. But all 2 of its variables are mapped to expressions that read no state, so under this mapping AtomicMove can never change.
 
 <sub>Not checked by any model</sub>
 
@@ -373,7 +373,7 @@ The model is checked with these concrete sizes and values:
 
 ### <a id="state"></a>What the system keeps track of
 
-The model's state consists of 5 variables. Every step of the system changes some of them.
+The model's state consists of 3 variables. Every step of the system changes some of them.
 
 *How values are shown:* `[a, b]` is a list · `{a, b}` is a set (no order, no duplicates) · `{ k → v }` is a map (dictionary) · `{ field: value }` is a record (struct/object) · a bare name like `c1` is a named value from the model setup (like an enum constant).
 
@@ -395,14 +395,6 @@ The model's state consists of 5 variables. Every step of the system changes some
 - **Changed by:** [`Send`](#def-Send)
 - **Checked by:** ⚠️ *no rule (other than its data shape) checks this value*
 
-#### <a id="var-at"></a>`at`
-
-- **Changed by:** ⚠️ *no action changes it — it keeps its initial value forever*
-
-#### <a id="var-value"></a>`value`
-
-- **Changed by:** ⚠️ *no action changes it — it keeps its initial value forever*
-
 ### <a id="interactions"></a>How the pieces interact
 
 Rounded boxes are the things that can happen (actions); cylinders are the data the system keeps. A solid arrow means the action can **change** that data; a thin grey line means it only **reads** it. An action with no arrow to some data leaves it alone.
@@ -414,8 +406,6 @@ flowchart LR
     var_src[("src")]:::variable
     var_dst[("dst")]:::variable
     var_phase[("phase")]:::variable
-    var_at[("at")]:::variable
-    var_value[("value")]:::variable
     act_Write --> var_src
     act_Send --> var_dst
     act_Send --> var_phase
@@ -468,7 +458,7 @@ For some `v` in `Values`:
 
 - [`src`](#var-src) becomes the chosen `v`
 
-Not mentioned by this action (their values are fixed by the definition that uses it, or are otherwise unconstrained — check the TLA+): [`at`](#var-at), [`value`](#var-value)
+Nothing else changes.
 
 <details><summary>Show TLA+</summary>
 
@@ -493,7 +483,7 @@ Write(v) == phase = "serving" /\ src' = v /\ UNCHANGED <<dst, phase>>
 - [`dst`](#var-dst) becomes [`src`](#var-src)
 - [`phase`](#var-phase) becomes `"done"`
 
-Not mentioned by this action (their values are fixed by the definition that uses it, or are otherwise unconstrained — check the TLA+): [`at`](#var-at), [`value`](#var-value)
+Nothing else changes.
 
 <details><summary>Show TLA+</summary>
 
@@ -509,7 +499,7 @@ These are *liveness* promises: things that must happen eventually, not in every 
 
 ### <a id="def-Refines"></a>⏳ `Refines` · over time — ⚠️ Unknown
 
-**What the formula actually checks:** `Abs!Spec`.
+**What the formula actually checks:** Every behavior of this model, seen through the mapping `Abs`, is a behavior that the simpler spec AtomicMove allows.
 
 ⚠️ **Unknown** — the check stopped before this was established
 
@@ -644,7 +634,7 @@ sequenceDiagram
 ## <a id="limits"></a>What this check does not cover
 
 - **Only the sizes of this setup are explored** (see [The things in the system](#things)). A bug that needs more processes, messages or steps than that will not be found.
-- **Data no rule checks:** [`src`](#var-src), [`dst`](#var-dst), [`phase`](#var-phase), [`at`](#var-at), [`value`](#var-value). Wrong values here would go unnoticed.
+- **Data no rule checks:** [`src`](#var-src), [`dst`](#var-dst), [`phase`](#var-phase). Wrong values here would go unnoticed.
 - **The model is not the code.** Even a fully checked model only shows the *design* is consistent; whether your implementation follows it is a separate question.
 
 ## <a id="findings"></a>All findings
@@ -671,13 +661,13 @@ About: `Refinement`
 
 at of AtomicMove is computed as `"src"`, which does not depend on any variable of the model. That part of the simple spec never changes, so the claim says nothing about it.
 
-About: [`at`](#var-at)
+About: `at`
 
 ### <a id="finding-refinement-constant-mapping-Vacuous-value"></a>❌ In the claimed simple view AtomicMove, value can never change
 
 value of AtomicMove is computed as `NoValue`, which does not depend on any variable of the model. That part of the simple spec never changes, so the claim says nothing about it.
 
-About: [`value`](#var-value)
+About: `value`
 
 ### <a id="finding-refinement-unchecked-Vacuous"></a>⚠️ Claims to behave like AtomicMove, but nothing checks it
 
@@ -765,7 +755,7 @@ Spec == Init /\ [][Next]_vars
 
 ### <a id="def-Init"></a>What `Init` means
 
-- [`src`](#var-src) equals `NoValue`, [`dst`](#var-dst) equals `NoValue`, and [`phase`](#var-phase) equals `"serving"` all hold
+- [`src`](#var-src) equals `NoValue`, [`dst`](#var-dst) equals `NoValue`, and [`phase`](#var-phase) equals `"serving"`
 
 <details><summary>Show TLA+</summary>
 
@@ -778,7 +768,7 @@ Init == src = NoValue /\ dst = NoValue /\ phase = "serving"
 ### <a id="def-Next"></a>What `Next` means
 
 - At least one of the following holds:
-  - There is some `v` in `Values` such that [`Write`](#def-Write)(`v`)
+  - There is some `v` in `Values` such that [`Write`](#def-Write)(`v`) holds
   - [`Send`](#def-Send)
 
 **Terms used:** [`Send`](#def-Send), [`Write`](#def-Write)

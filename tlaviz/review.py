@@ -795,7 +795,21 @@ def _incomplete_note(r: TLCResult | None) -> str:
         return f"the exploration ran out of time after {_plural(r.stats.distinct or 0, 'state')}"
     if r.status == "cancelled":
         return "the review was cancelled"
+    if _out_of_memory(r):
+        return (
+            f"there was not enough memory to finish (the model checker ran out of memory after "
+            f"{_plural(r.stats.distinct or 0, 'state')})"
+        )
     return f"the exploration stopped early ({r.summary})"
+
+
+def _out_of_memory(r: TLCResult | None) -> bool:
+    """TLC reports running out of Java heap as "Java ran out of memory...", "GC overhead
+    limit exceeded" or "Java heap space" (OutOfMemoryError)."""
+    if r is None or r.status in ("ok", "timeout", "cancelled"):
+        return False
+    text = " ".join([r.summary or "", *(r.errors or [])])
+    return any(m in text for m in ("ran out of memory", "OutOfMemoryError", "GC overhead limit exceeded", "Java heap space"))
 
 
 def _run_findings(ctx: _Ctx, main: TLCResult, invariants: list[str]) -> list[Finding]:
@@ -1996,6 +2010,26 @@ def refinement_correspondence(
         main = _tlc.run_tlc(ctx.spec, ctx.cfg, timeout=timeout, coverage=False, cancel_event=cancel_event)
     ref.status, notes = _claim_status(ref, cfg_text, main, ctx.ir)
     ref.notes = list(ref.notes) + notes
+    ref.correspondence = []
+    ref.abstract_actions_never_matched = []
+    ref.abstract_variables_never_changing = []
+    if (
+        ref.status == "violated"
+        and main is not None
+        and (
+            not main.trace
+            or "violated by the initial state" in " ".join([main.summary or ""] + list(main.errors or []))
+        )
+    ):
+        ref.notes.append("Not computed: the claim is already broken at the very first state.")
+        return ref
+    variable_mappings = [m for m in ref.mapping if m.kind == "variable"]
+    if variable_mappings and all(not m.impl_variables for m in variable_mappings):
+        ref.notes.append(
+            "Not computed: none of the simple spec's variables are computed from this model's state yet, "
+            "so every step would trivially be 'no visible effect'."
+        )
+        return ref
     if ctx.flat is None:
         ref.notes.append("The implementation's actions could not be isolated; no step correspondence.")
         return ref
@@ -2028,16 +2062,20 @@ def refinement_correspondence(
         probes[p] = k
     body += "TLAVIZ_ProbeNext ==\n  \\/ " + _tlc.FLAT_NEXT + "\n" + "".join(f"  \\/ {p}\n" for p in probes)
     defs, lines = flat.behavior("TLAVIZ_ProbeNext")
-    r, _ = side.run(
-        ctx,
-        body + defs,
-        _tlc._wrapper_cfg(ctx.sections, keep_behavior=False, extra=lines),
-        timeout=timeout,
-        dump=False,
-        extra_args=_COVERAGE_INTERVAL,
-        cancel_event=cancel_event,
-        workers=workers if workers is not None else max(1, min(4, (os.cpu_count() or 2) // 2)),
-    )
+    try:
+        r, _ = side.run(
+            ctx,
+            body + defs,
+            _tlc._wrapper_cfg(ctx.sections, keep_behavior=False, extra=lines),
+            timeout=timeout,
+            dump=False,
+            extra_args=_COVERAGE_INTERVAL,
+            cancel_event=cancel_event,
+            workers=workers if workers is not None else max(1, min(4, (os.cpu_count() or 2) // 2)),
+        )
+    except TLCError as exc:
+        ref.notes.append(f"The step correspondence could not be computed: {exc}")
+        return ref
     found: dict[str, int] = {}
     for c in r.coverage:
         if c.kind == "action" and c.action in probes:
@@ -2049,18 +2087,25 @@ def refinement_correspondence(
             pairs[key] = pairs.get(key, 0) + found.get(p, 0)
     from .review_types import StepCorrespondence
 
-    corr = []
-    for (ilab, alab), n in sorted(pairs.items(), key=lambda kv: (kv[0][0], kv[0][1] is None, kv[0][1] or "")):
-        if complete and n == 0:
-            continue
-        corr.append(StepCorrespondence(ilab, alab, n if complete else None))
-    ref.correspondence = corr
+    # counts are only meaningful when the exploration was exhaustive: never emit placeholders
     if complete:
+        ref.correspondence = [
+            StepCorrespondence(ilab, alab, n)
+            for (ilab, alab), n in sorted(pairs.items(), key=lambda kv: (kv[0][0], kv[0][1] is None, kv[0][1] or ""))
+            if n > 0
+        ]
         matched = {alab for (_, alab), n in pairs.items() if alab is not None and n > 0}
         ref.abstract_actions_never_matched = sorted({alab for _, alab in side.acts} - matched)
         ref.abstract_variables_never_changing = [
             v for k, v in enumerate(side.variables) if found.get(f"TLAVIZ_V_{k}", 0) == 0
         ]
+    elif _out_of_memory(r):
+        ref.notes.append(
+            "Not enough memory to compute the step correspondence: counting steps needs TLC's coverage "
+            f"profiler, which ran out of memory after {_plural(r.stats.distinct or 0, 'state')} "
+            f"(Java heap {next((a[4:] for a in (r.command or []) if a.startswith('-Xmx')), '?')}; set TLAVIZ_TLC_HEAP, e.g. 8g, to allow more). "
+            "This says nothing about whether the claim holds."
+        )
     else:
         ref.notes.append(
             "The step correspondence is unknown: " + (_incomplete_note(r) if r.status != "parse_error" else r.summary)
@@ -2106,7 +2151,10 @@ def abstract_trace(spec_path: str, cfg_path: str | None, ref, trace: list[TraceS
         body += f"TLAVIZ_S_{i} ==\n{conj}\nTLAVIZ_N_{i} ==\n{primed}\n"
     steps = sorted({(ids[k], ids[k + 1]) for k in range(len(ids) - 1)})
     body += "TLAVIZ_Init == " + " \\/ ".join(f"TLAVIZ_S_{i}" for i in range(1, len(uniq) + 1)) + "\n"
-    body += "TLAVIZ_Replay ==\n" + "\n".join(f"  \\/ (TLAVIZ_S_{a} /\\ TLAVIZ_N_{b})" for a, b in steps) + "\n" if steps else "TLAVIZ_Replay == FALSE\n"
+    body += "TLAVIZ_Replay ==\n" + "\n".join(f"  \\/ (TLAVIZ_S_{a} /\\ TLAVIZ_N_{b})" for a, b in steps) + "\n" if steps else (
+        # no steps (one-state trace): TLC rejects a constant next-state relation
+        f"TLAVIZ_Replay == FALSE /\\ UNCHANGED <<{', '.join(variables)}>>\n"
+    )
     body += "TLAVIZ_Ix == CASE " + " [] ".join(f"TLAVIZ_S_{i} -> {i}" for i in range(1, len(uniq) + 1)) + " [] OTHER -> 0\n"
     body += f'TLAVIZ_ShowState == TLAVIZ_TLC!PrintT(<<"TLAVIZ_ABS", TLAVIZ_Ix, {ABS_INSTANCE}!TLAVIZ_ARec>>)\n'
     tests = ", ".join(f"IF {ABS_INSTANCE}!{a} THEN 1 ELSE 0" for a, _ in side.acts) or ""
