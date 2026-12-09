@@ -402,10 +402,15 @@ def _not_guaranteed(spec: SpecIR, result: GuaranteeReport, reports: dict, cfgs: 
         if m.name not in visible:
             continue
         for v in m.variables:
-            if v.name not in covered:
-                out.append(NonGuarantee("unchecked_state",
-                                        f"Nothing that is checked or proved looks at {{{{var:{v.name}}}}}: a wrong "
-                                        "value there would go unnoticed.", [v.name]))
+            if v.name in covered:
+                continue
+            why = [_weak_reader(g) for g in result.guarantees if v.name in g.reads]
+            if why:
+                text = (f"No passing check covers the value of {{{{var:{v.name}}}}}: {'; '.join(why)}. A wrong "
+                        "value there could go unnoticed.")
+            else:
+                text = f"No rule looks at {{{{var:{v.name}}}}}: a wrong value there would go unnoticed."
+            out.append(NonGuarantee("unchecked_state", text, [v.name]))
     seen: set[tuple] = set()
     for c in sorted(reports):
         rep = reports[c]
@@ -450,6 +455,13 @@ def _not_guaranteed(spec: SpecIR, result: GuaranteeReport, reports: dict, cfgs: 
             out.append(NonGuarantee("scope", f"Every model that was run uses only {what}: behaviors that need more "
                                              f"of {{{{const:{k}}}}} are not covered.", [k]))
     return out
+
+
+def _weak_reader(g: Guarantee) -> str:
+    status = {STRENGTH_BROKEN: "is broken", STRENGTH_PARTIAL: "was only partly checked",
+              STRENGTH_UNCHECKED: "is not checked"}.get(g.strength)
+    parts = (["only checks its data shape"] if g.kind == "type" else []) + ([status] if status else [])
+    return f"{{{{def:{g.name}}}}} {' and '.join(parts)}"
 
 
 def _has_liveness(ctx, uid: int) -> bool:
